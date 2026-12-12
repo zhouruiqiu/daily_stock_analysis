@@ -1,22 +1,55 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = REPO_ROOT / "scripts" / "deploy_remote.sh"
 
 
-def run_deploy(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+@pytest.fixture
+def deploy_root(tmp_path: Path) -> Path:
+    """Exercise the real packager without depending on a local Web build or virtualenv."""
+    root = tmp_path / "project"
+    (root / "scripts").mkdir(parents=True)
+    for name in (
+        "scripts/deploy_remote.sh", "scripts/check_static_assets.py",
+        "main.py", "server.py", "webui.py", "requirements.txt",
+    ):
+        shutil.copyfile(REPO_ROOT / name, root / name)
+    for name in ("api", "bot", "data_provider", "src", "strategies"):
+        shutil.copytree(REPO_ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+
+    (root / "venv/bin").mkdir(parents=True)
+    (root / "venv/bin/python").symlink_to(sys.executable)
+    (root / "static/assets").mkdir(parents=True)
+    (root / "static/index.html").write_text('<script src="/assets/app.js"></script>', encoding="utf-8")
+    (root / "static/assets/app.js").write_text("export {};", encoding="utf-8")
+
+    # Exclusions must hold even when the deployment source contains persistent state.
+    (root / ".env").touch()
+    for name in ("data", "logs", "reports"):
+        (root / name).mkdir()
+    return root
+
+
+def run_deploy(
+    *args: str,
+    root: Path = REPO_ROOT,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     command_env = os.environ.copy()
     command_env.pop("DSA_DEPLOY_TARGET", None)
     if env:
         command_env.update(env)
     return subprocess.run(
-        ["bash", str(SCRIPT), *args],
-        cwd=REPO_ROOT,
+        ["bash", str(root / "scripts/deploy_remote.sh"), *args],
+        cwd=root,
         env=command_env,
         capture_output=True,
         text=True,
@@ -40,10 +73,11 @@ def test_deploy_requires_target_before_network_activity() -> None:
     assert "DSA_DEPLOY_TARGET" in result.stderr
 
 
-def test_dry_run_prints_runtime_manifest_without_persistent_paths() -> None:
+def test_dry_run_prints_runtime_manifest_without_persistent_paths(deploy_root: Path) -> None:
     result = run_deploy(
         "--dry-run",
         "--skip-tests",
+        root=deploy_root,
         env={"DSA_DEPLOY_TARGET": "deploy@example.invalid"},
     )
 
@@ -77,6 +111,7 @@ def write_fake_command(directory: Path, name: str, body: str) -> None:
 
 def test_deploy_uploads_allowlisted_release_and_runs_remote_safety_flow(
     tmp_path: Path,
+    deploy_root: Path,
 ) -> None:
     fakebin = tmp_path / "bin"
     fakebin.mkdir()
@@ -106,6 +141,7 @@ def test_deploy_uploads_allowlisted_release_and_runs_remote_safety_flow(
 
     env = {
         "PATH": f"{fakebin}:{os.environ['PATH']}",
+        "TMPDIR": str(tmp_path),
         "COMMAND_LOG": str(command_log),
         "ARCHIVE_LOG": str(archive_log),
         "DSA_DEPLOY_TARGET": "deploy@example.invalid",
@@ -113,7 +149,7 @@ def test_deploy_uploads_allowlisted_release_and_runs_remote_safety_flow(
         "DSA_DEPLOY_SERVICE": "dsa-test",
         "DSA_DEPLOY_HEALTH_URL": "http://127.0.0.1:18000/api/health?probe=a&full=1",
     }
-    result = run_deploy("--skip-tests", env=env)
+    result = run_deploy("--skip-tests", root=deploy_root, env=env)
 
     assert result.returncode == 0, result.stderr
     commands = command_log.read_text(encoding="utf-8")
@@ -127,6 +163,8 @@ def test_deploy_uploads_allowlisted_release_and_runs_remote_safety_flow(
     archive_entries = archive_log.read_text(encoding="utf-8").splitlines()
     assert "main.py" in archive_entries
     assert "static/" in archive_entries
+    assert "static/index.html" in archive_entries
+    assert "static/assets/app.js" in archive_entries
     assert not any(entry == ".env" or entry.startswith(".env/") for entry in archive_entries)
     assert not any(entry.startswith("venv/") for entry in archive_entries)
     assert not any(entry.startswith("data/") for entry in archive_entries)
