@@ -189,6 +189,23 @@ CHANNEL_SPECS: Tuple[NotificationChannelSpec, ...] = (
         note="Enterprise WeChat application message; sender IP must be in the app trusted IP allowlist (errcode 60020 otherwise).",
     ),
     NotificationChannelSpec(
+        channel=NotificationChannel.WECOM_AIBOT.value,
+        display_name=ChannelDetector.get_channel_name(NotificationChannel.WECOM_AIBOT),
+        kind="configured",
+        minimal_keys=("WECOM_AIBOT_PUSH_ENABLED", "WECOM_AIBOT_PUSH_CHAT_ID"),
+        advanced_keys=(
+            "WECOM_AIBOT_ENABLED",
+            "WECOM_AIBOT_BOT_ID",
+            "WECOM_AIBOT_SECRET",
+            "WECOM_AIBOT_REPLY_STREAM",
+        ),
+        note=(
+            "Push rides the long-connection client: WECOM_AIBOT_ENABLED=true plus "
+            "BOT_ID/SECRET are also required, and the target session must already "
+            "exist (the user must have messaged the bot before)."
+        ),
+    ),
+    NotificationChannelSpec(
         channel=NotificationChannel.UNKNOWN.value,
         display_name=ChannelDetector.get_channel_name(NotificationChannel.UNKNOWN),
         kind="fallback",

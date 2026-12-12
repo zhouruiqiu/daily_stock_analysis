@@ -29,6 +29,7 @@ export type ScreeningCandidate = {
   score?: number | null;
   screenScore?: number | null;
   reason: string;
+  riskSummary?: string;
   riskLevel?: string;
   riskFlags?: string[];
   llmScore?: number | null;
@@ -49,6 +50,12 @@ export type ScreeningCandidate = {
   factorScores?: Record<string, number>;
   postAnalysisSummaries?: Record<string, string>;
   postAnalysisTags?: string[];
+  whySelected?: ScreeningExplanationItem[];
+  whyNow?: ScreeningExplanationItem[];
+  explanationQuality?: {
+    whySelected?: 'ok' | 'partial' | 'unknown' | string;
+    whyNow?: 'ok' | 'partial' | 'unknown' | string;
+  };
   dsaContext?: {
     enriched?: boolean;
     quote?: Record<string, unknown>;
@@ -87,6 +94,23 @@ export type ScreeningCandidate = {
   raw: Record<string, unknown>;
 };
 
+export type ScreeningExplanationItem = {
+  code: string;
+  text: string;
+  source: string;
+  quality: 'observed' | 'inferred' | 'unknown' | string;
+  value?: number | null;
+};
+
+export type ScreeningStrategyStyle = {
+  riskProfile?: string;
+  holdingPeriod?: string;
+  executionStyle?: string;
+  marketRegime?: string[];
+  capitalProfile?: string;
+  uiBadge?: string;
+};
+
 export type ScreeningStrategy = {
   id: string;
   name: string;
@@ -99,6 +123,10 @@ export type ScreeningStrategy = {
   analysisSkills?: string[];
   marketScope?: string[];
   market?: string;
+  requiresDailyFeatures?: boolean;
+  activeFilters?: string[];
+  factorWeights?: Record<string, number>;
+  style?: ScreeningStrategyStyle;
 };
 
 export type ScreeningStrategiesResponse = {
@@ -208,6 +236,7 @@ export type ScreeningScreenResponse = {
   candidateCount: number;
   runId?: string;
   strategy?: string;
+  analysisSkills?: string[];
   market?: string;
   snapshotCount?: number;
   afterFilterCount?: number;

@@ -8,6 +8,7 @@ import logging
 import math
 from dataclasses import asdict, fields
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -19,6 +20,7 @@ from src.services.screening.models import (
     StrategyInfo,
     StrategyStyle,
 )
+from src.services.screening.normalize import normalize_analysis_skills
 
 logger = logging.getLogger(__name__)
 _TOP_LEVEL_KEYS = {
@@ -239,12 +241,15 @@ def load_strategy(filepath: Path) -> Strategy:
 
     hard_filters = HardFilterConfig(**hf_data)
     factor_weights = _validated_factor_weights(screening_data, filepath)
-
     screening = ScreeningConfig(
         enabled=screening_data.get("enabled", False),
         market_scope=screening_data.get("market_scope", ["cn"]),
         hard_filters=hard_filters,
-        tech_weight=screening_data.get("tech_weight", 0.35),
+        tech_weight=_validated_tech_weight(
+            screening_data,
+            filepath,
+            has_factor_weights=bool(factor_weights),
+        ),
         factor_weights=factor_weights,
         snapshot_requirements=_optional_mapping(
             screening_data,
@@ -271,6 +276,9 @@ def load_strategy(filepath: Path) -> Strategy:
         max_output=screening_data.get("max_output", 5),
     )
 
+    from src.services.screening.scorer import normalized_factor_weights
+
+    normalized_factor_weights(screening)
     evaluation_profile = _evaluation_profile(data, filepath)
 
     return Strategy(
@@ -280,7 +288,7 @@ def load_strategy(filepath: Path) -> Strategy:
         version=str(data.get("version", "1")),
         category=data.get("category", "trend"),
         tags=list(data.get("tags", []) or []),
-        analysis_skills=_string_list(data.get("analysis_skills")),
+        analysis_skills=normalize_analysis_skills(data.get("analysis_skills")),
         style=_strategy_style(data, filepath),
         evaluation_profile=evaluation_profile,
         screening=screening,
@@ -317,37 +325,6 @@ def _validate_hard_filter_bounds(hard_filters: dict, filepath: Path) -> None:
                 f"min {minimum:g} exceeds max {maximum:g}"
             )
 
-
-def _validated_factor_weights(screening_data: dict, filepath: Path) -> dict[str, float]:
-    raw_weights = screening_data.get("factor_weights", {})
-    if not isinstance(raw_weights, dict):
-        raise ValueError(f"Invalid factor_weights in strategy file {filepath.name}: expected a mapping")
-
-    weights: dict[str, float] = {}
-    for factor, raw_value in raw_weights.items():
-        try:
-            value = float(raw_value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"Invalid factor_weights in strategy file {filepath.name}: "
-                f"weight for {factor!r} must be numeric"
-            ) from exc
-        if not math.isfinite(value):
-            raise ValueError(
-                f"Invalid factor_weights in strategy file {filepath.name}: "
-                f"weight for {factor!r} must be finite"
-            )
-        if value < 0:
-            raise ValueError(
-                f"Invalid factor_weights in strategy file {filepath.name}: weights must be non-negative"
-            )
-        weights[str(factor)] = value
-
-    if weights and not any(value > 0 for value in weights.values()):
-        raise ValueError(
-            f"Invalid factor_weights in strategy file {filepath.name}: at least one weight must be positive"
-        )
-    return weights
 
 def load_all_strategies(strategies_dir: Path) -> dict[str, Strategy]:
     """Load all strategies from a directory."""
@@ -391,6 +368,7 @@ def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
     """List available screening strategies."""
     from src.services.screening.config import Config
     from src.services.screening.filter import requires_daily_features
+    from src.services.screening.scorer import normalized_factor_weights
 
     if strategies_dir is None:
         strategies_dir = Config.from_env().strategies_dir
@@ -398,26 +376,30 @@ def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
     strategies = load_all_strategies(strategies_dir)
     infos: list[StrategyInfo] = []
     for s in strategies.values():
-        daily_required = requires_daily_features(s.screening.hard_filters)
-        infos.append(StrategyInfo(
-            name=s.name,
-            display_name=s.display_name,
-            description=s.description,
-            version=s.version,
-            category=s.category,
-            tags=s.tags,
-            analysis_skills=s.analysis_skills,
-            market_scope=s.screening.market_scope,
-            requires_daily_features=daily_required,
-            data_requirements=_strategy_data_requirements(s, daily_required=daily_required),
-            required_snapshot_fields=_required_snapshot_fields(s.screening.hard_filters),
-            required_daily_fields=_required_daily_fields(s.screening.hard_filters),
-            active_filters=_active_hard_filters(s.screening.hard_filters),
-            factor_weights={key: float(value) for key, value in s.screening.factor_weights.items()},
-            profile_keys=_strategy_profile_keys(s.screening),
-            style=_style_to_dict(s.style),
-            evaluation_profile=asdict(s.evaluation_profile),
-        ))
+        try:
+            daily_required = requires_daily_features(s.screening.hard_filters)
+            infos.append(StrategyInfo(
+                name=s.name,
+                display_name=s.display_name,
+                description=s.description,
+                version=s.version,
+                category=s.category,
+                tags=s.tags,
+                analysis_skills=s.analysis_skills,
+                market_scope=s.screening.market_scope,
+                requires_daily_features=daily_required,
+                data_requirements=_strategy_data_requirements(s, daily_required=daily_required),
+                required_snapshot_fields=_required_snapshot_fields(s.screening.hard_filters),
+                required_daily_fields=_required_daily_fields(s.screening.hard_filters),
+                active_filters=_active_hard_filters(s.screening.hard_filters),
+                factor_weights=normalized_factor_weights(s.screening),
+                profile_keys=_strategy_profile_keys(s.screening),
+                style=_style_to_dict(s.style),
+                evaluation_profile=asdict(s.evaluation_profile),
+            ))
+        except Exception as exc:
+            logger.warning("Skipping invalid strategy metadata for %s: %s", s.name, exc)
+            continue
     return infos
 
 
@@ -887,6 +869,8 @@ def _active_hard_filters(filters_config: HardFilterConfig) -> list[str]:
             if bool(value):
                 active.append(name)
             continue
+        if isinstance(value, (list, tuple, set, dict)) and len(value) == 0:
+            continue
         if value != default and value is not None and value is not False:
             active.append(name)
     return active
@@ -1151,6 +1135,61 @@ def _raise_unknown_keys(data: dict, allowed_keys: set[str], context: str) -> Non
         raise ValueError(
             f"Unknown keys in {context}: {', '.join(unknown_keys)}"
         )
+
+
+def _coerce_finite_float(raw: object, context: str) -> float:
+    if not isinstance(raw, (int, float, str)):
+        raise ValueError(f"Invalid {context}: expected finite number")
+    try:
+        value = float(raw.strip() if isinstance(raw, str) else raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid {context}: expected finite number") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"Invalid {context}: expected finite number")
+    return value
+
+
+def _validated_tech_weight(
+    screening_data: dict,
+    filepath: Path,
+    *,
+    has_factor_weights: bool = False,
+) -> float:
+    raw = screening_data.get("tech_weight", 0.35)
+    if raw is None:
+        return 0.35
+    if has_factor_weights:
+        try:
+            return _coerce_finite_float(raw, f"tech_weight in strategy file {filepath.name}")
+        except (TypeError, ValueError, OverflowError):
+            return 0.35
+    return _coerce_finite_float(raw, f"tech_weight in strategy file {filepath.name}")
+
+
+def _validated_factor_weights(screening_data: dict, filepath: Path) -> dict[Any, Any]:
+    raw = screening_data.get("factor_weights", {})
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid factor_weights section in strategy file: {filepath}")
+
+    from src.services.screening.scorer import factor_score_columns
+
+    known_factors = factor_score_columns()
+    validated: dict[Any, Any] = {}
+    for key, weight in raw.items():
+        if isinstance(key, str) and key in known_factors:
+            validated[key] = _coerce_finite_float(
+                weight, f"factor weight '{key}' in strategy file {filepath.name}"
+            )
+        else:
+            validated[key] = weight
+    effective = [value for key, value in validated.items() if key in known_factors]
+    if any(value < 0 for value in effective):
+        raise ValueError(f"Invalid factor_weights in {filepath.name}: weights must be non-negative")
+    if effective and not any(effective):
+        raise ValueError(f"Invalid factor_weights in {filepath.name}: at least one weight must be positive")
+    return validated
 
 
 def _optional_mapping(

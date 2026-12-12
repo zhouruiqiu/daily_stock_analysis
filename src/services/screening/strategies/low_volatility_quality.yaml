@@ -8,6 +8,7 @@ version: "1.0"
 category: quality
 tags: [quality, defensive, low_volatility, daily_k]
 evaluation_profile: {cohort: preopen_previous_close, risk_tier: low, max_position_pct: 0.10}
+analysis_skills: [momentum_quality, growth_quality]
 style:
   risk_profile: defensive
   holding_period: swing

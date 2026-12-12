@@ -501,7 +501,7 @@ def _resolve_position_analysis_context(
     symbol: str,
     account_id: Optional[int],
 ) -> dict:
-    target = service._normalize_symbol_for_position(symbol)
+    target = service._normalize_symbol_for_position(symbol, strict=True)
     if not target:
         raise ValueError("symbol must not be empty")
 
@@ -676,7 +676,7 @@ def _current_market_trend_state() -> str:
         snapshot = monitor.run_once()
         return MarketTrendState(snapshot.state).value
     except Exception as exc:  # noqa: BLE001 - fallback to neutral, plan still computes
-        logger.warning("[TradingPlan] 大盘状态读取失败，按 neutral 处理: %s", exc)
+        logger.warning("[TradingPlan] Market state unavailable, using neutral: %s", exc)
         return "neutral"
 
 

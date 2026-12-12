@@ -528,6 +528,51 @@ def test_market_share_image_uses_payload_color_scheme_for_sector_rankings():
     assert ".ranking-row.lagging strong{color:#0a9c58}" not in html
 
 
+def test_market_share_image_prefers_labelled_sampled_themes_over_industries():
+    note = "东方财富板块异动样本，按涨跌幅排序。"
+    html = build_share_image_html(
+        "## 2026-12-02 A股大盘复盘\n\n### 三、板块主线\n\n"
+        f"口径：{note}\n\n"
+        "| 排名 | 概念板块 | 涨跌幅 |\n| --- | --- | --- |\n"
+        "| 1 | CXO | -2.10% |\n",
+        structured_payload={
+            "kind": "market_review",
+            "sectors": {"top": [{"name": "建筑安装业", "change_pct": 9.81}]},
+            "concepts": {"bottom": [
+                {"name": "CXO", "change_pct": -2.1, "source": "eastmoney_board_movers_sample"}
+            ]},
+        },
+    )
+
+    assert html.count(note) == 1
+    assert '<div class="ranking-row lagging"><b>01</b><span>CXO</span>' in html
+    assert "建筑安装业" not in html
+
+
+def test_market_share_image_restores_industries_for_invalid_saved_themes():
+    broad_theme = {"name": "融资融券", "change_pct": 5.0}
+    html = build_share_image_html(
+        "## A股大盘复盘\n\n### 三、板块主线\n\n"
+        "#### Lagging Concepts\n\n| Rank | Sector | Change |\n| --- | --- | --- |\n| 1 | 融资融券 | -5.00% |\n\n"
+        "### 指数结构\n\n保留这段指数说明。\n",
+        structured_payload={
+            "version": 1,
+            "kind": "market_review",
+            "sectors": {"top": [{"name": "半导体", "change_pct": 2.0}]},
+            "concepts": {
+                "top": [broad_theme],
+                "bottom": [broad_theme, {"name": "玻璃基板", "change_pct": 1.0}],
+            },
+        },
+    )
+
+    assert "半导体" in html
+    assert "融资融券" not in html
+    assert "玻璃基板" not in html
+    assert '<section class="report-fallback">' in html
+    assert "保留这段指数说明。" in html
+
+
 def test_market_share_image_merges_partial_structured_sectors_with_markdown_fallback():
     payload = {
         "kind": "market_review",
@@ -1967,3 +2012,60 @@ def test_desktop_backend_build_scripts_bundle_share_image_assets():
     for relative_path in ("scripts/build-backend.ps1", "scripts/build-backend-macos.sh"):
         content = (root / relative_path).read_text(encoding="utf-8")
         assert "src/assets/share_image" in content
+
+
+def test_share_image_declares_supported_cjk_fonts_and_docker_installs_them():
+    html = build_share_image_html(
+        "# 贵州茅台 600519 分析报告\n\n## 核心判断\n\n- 趋势偏多\n",
+        generated_on=date(2026, 8, 24),
+    )
+
+    assert 'html[lang="zh-CN"] body' in html
+    assert '"Noto Sans CJK SC"' in html
+    assert 'html[lang="ko"] body' in html
+    assert '"Noto Sans CJK KR"' in html
+
+    dockerfile = (
+        Path(__file__).resolve().parents[1] / "docker" / "Dockerfile"
+    ).read_text(encoding="utf-8")
+    assert "fonts-noto-cjk \\" in dockerfile
+
+
+def test_japanese_stock_share_image_uses_english_report_cjk_fallback():
+    html = build_share_image_html(
+        "# トヨタ自動車 7203.T Analysis Report\n\n## Core Conclusion\n\n- Bullish trend.\n",
+        generated_on=date(2026, 8, 24),
+        structured_payload={
+            "code": "7203.T",
+            "name": "トヨタ自動車",
+            "report_language": "en",
+        },
+    )
+
+    assert 'class="poster stock"' in html
+    assert '<html lang="en">' in html
+    assert '"Segoe UI", "Noto Sans CJK SC", "Noto Sans CJK KR"' in html
+    assert '"Noto Sans CJK SC"' in html
+    assert "トヨタ自動車" in html
+
+
+def test_japanese_market_share_image_uses_korean_report_font_contract():
+    html = build_share_image_html(
+        "# 日股市场复盘\n\n## 主要指数\n\n- 日経平均株価上涨。\n",
+        generated_on=date(2026, 8, 24),
+        structured_payload={
+            "kind": "market_review",
+            "region": "jp",
+            "report_language": "ko",
+            "title": "일본 시장 리뷰",
+            "indices": [
+                {"name": "日経平均株価", "current": 42123.45, "change_pct": 0.8},
+            ],
+        },
+    )
+
+    assert 'class="poster market"' in html
+    assert '<html lang="ko">' in html
+    assert 'html[lang="ko"] body' in html
+    assert '"Noto Sans CJK KR"' in html
+    assert "日経平均株価" in html

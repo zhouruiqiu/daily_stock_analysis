@@ -224,7 +224,7 @@ class NotificationDigestService:
             )
             sent_ok = bool(getattr(result, "success", False))
         except Exception as exc:  # noqa: BLE001 - 发送失败保留事件，下个时点重试
-            logger.warning("[NotificationDigest] 简报发送失败（事件保留待重试）: %s", exc)
+            logger.warning("[NotificationDigest] Digest delivery failed, keeping events for retry: %s", exc)
             sent_ok = False
 
         stats["sent"] = sent_ok

@@ -458,9 +458,9 @@ class PortfolioTradingPlanService:
             try:
                 quote = fetcher.get_realtime_quote(code, log_final_failure=False)
             except Exception as exc:
-                logger.debug("[TradingPlan] %s 实时行情失败: %s", code, exc)
+                logger.debug("[TradingPlan] Quote failed for %s: %s", code, exc)
         except Exception as exc:
-            logger.warning("[TradingPlan] %s 行情数据失败: %s", code, exc)
+            logger.warning("[TradingPlan] Market data failed for %s: %s", code, exc)
         if trend is None:
             quality = "missing" if quote is None else "partial"
         elif quote is None:

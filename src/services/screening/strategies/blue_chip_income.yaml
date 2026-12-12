@@ -8,6 +8,7 @@ version: "1.1"
 category: value
 tags: [value, blue_chip, defensive, snapshot_only]
 evaluation_profile: {cohort: preopen_previous_close, risk_tier: low, max_position_pct: 0.10}
+analysis_skills: [expectation_repricing, box_oscillation]
 style:
   risk_profile: defensive
   holding_period: watchlist

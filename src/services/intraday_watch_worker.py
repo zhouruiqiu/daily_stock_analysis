@@ -104,11 +104,11 @@ class IntradayWatchWorker:
         try:
             config = self.config_provider()
         except Exception as exc:
-            logger.warning("[IntradayWatch] 加载配置失败: %s", exc)
+            logger.warning("[IntradayWatch] Config load failed: %s", exc)
             return stats
 
         if not getattr(config, "intraday_watch_enabled", False):
-            logger.debug("[IntradayWatch] 未启用 (intraday_watch_enabled=false)，跳过")
+            logger.debug("[IntradayWatch] Skipping disabled watch")
             return stats
 
         # 1) 盘中时段门控（只有 INTRADAY / CLOSING_AUCTION 才真正分析+推送）
@@ -117,7 +117,7 @@ class IntradayWatchWorker:
         phase = self._current_phase(market, current)
         if phase is None:
             # 判断失败（如 exchange-calendars 未装），保守跳过，避免非盘中打扰
-            logger.info("[IntradayWatch] 市场阶段判断失败，跳过本轮")
+            logger.info("[IntradayWatch] Skipping tick: unknown market phase")
             stats["skipped"] = 1
             return stats
         from src.core.trading_calendar import MarketPhase
@@ -127,14 +127,14 @@ class IntradayWatchWorker:
             or (phase is MarketPhase.POSTMARKET and (current.hour, current.minute) == (15, 0))
         )
         if phase not in (MarketPhase.INTRADAY, MarketPhase.CLOSING_AUCTION) and not boundary_slot:
-            logger.info("[IntradayWatch] 当前非 %s 盘中（%s），跳过", market, phase.value)
+            logger.info("[IntradayWatch] Skipping closed session %s (%s)", market, phase.value)
             stats["skipped"] = 1
             return stats
 
         # 2) 持仓代码（STOCK_LIST）
         stock_codes: List[str] = list(getattr(config, "stock_list", []) or [])
         if not stock_codes:
-            logger.info("[IntradayWatch] STOCK_LIST 为空，跳过")
+            logger.info("[IntradayWatch] Skipping empty STOCK_LIST")
             stats["skipped"] = 1
             return stats
         stats["checked"] = len(stock_codes)
@@ -148,7 +148,7 @@ class IntradayWatchWorker:
         try:
             positions = self.position_provider()
         except Exception as exc:
-            logger.warning("[IntradayWatch] 读取持仓失败，降级为自选技术观察: %s", exc)
+            logger.warning("[IntradayWatch] Portfolio unavailable, using watchlist: %s", exc)
         items: List[Dict[str, Any]] = []
         for code in stock_codes:
             try:
@@ -157,11 +157,11 @@ class IntradayWatchWorker:
                     items.append(item)
                     stats["analyzed"] += 1
             except Exception as exc:
-                logger.warning("[IntradayWatch] 分析 %s 失败: %s", code, exc)
+                logger.warning("[IntradayWatch] Analysis failed for %s: %s", code, exc)
                 stats["failed"] += 1
 
         if not items:
-            logger.info("[IntradayWatch] 本轮无可用分析结果，跳过推送")
+            logger.info("[IntradayWatch] No results to send")
             return stats
 
         # 4) 拼简报 + 推送
@@ -169,9 +169,9 @@ class IntradayWatchWorker:
             content = self._format_intraday_watch(market, phase, items, now=current)
             if self._notify(content):
                 stats["notified"] = 1
-                logger.info("[IntradayWatch] 盯盘简报已推送（%d/%d 只）", len(items), stats["checked"])
+                logger.info("[IntradayWatch] Watch summary sent (%d/%d symbols)", len(items), stats["checked"])
         except Exception as exc:
-            logger.error("[IntradayWatch] 推送失败: %s", exc)
+            logger.error("[IntradayWatch] Delivery failed: %s", exc)
 
         return stats
 
@@ -184,7 +184,7 @@ class IntradayWatchWorker:
 
             return infer_market_phase(market, current_time=current)
         except Exception as exc:
-            logger.warning("[IntradayWatch] infer_market_phase(%s) 失败: %s", market, exc)
+            logger.warning("[IntradayWatch] infer_market_phase(%s) failed: %s", market, exc)
             return None
 
     def _analyze_one(
@@ -197,7 +197,7 @@ class IntradayWatchWorker:
         """单只持仓：取日K → 技术面；再取实时盘口。任一失败返回 None。"""
         df, _source = fetcher.get_daily_data(code, days=_DAILY_LOOKBACK_DAYS)
         if df is None or getattr(df, "empty", True) or len(df) < 20:
-            logger.warning("[IntradayWatch] %s 日K数据不足（<20 行），跳过", code)
+            logger.warning("[IntradayWatch] Skipping %s: fewer than 20 daily bars", code)
             return None
 
         trend = analyzer.analyze(df, code)
@@ -205,7 +205,7 @@ class IntradayWatchWorker:
         try:
             quote = fetcher.get_realtime_quote(code, log_final_failure=False)
         except Exception as exc:
-            logger.debug("[IntradayWatch] %s 实时行情获取失败: %s", code, exc)
+            logger.debug("[IntradayWatch] Quote unavailable for %s: %s", code, exc)
         from src.services.intraday_position_scorer import (
             IntradayPositionScorer,
             normalize_position_symbol,
@@ -388,8 +388,7 @@ def run_intraday_watch_loop(
 
     if not intraday_capabilities_enabled(config):
         logger.error(
-            "[IntradayWatch] 未启用任何盘中任务，请检查 INTRADAY_WATCH_ENABLED、"
-            "INTRADAY_MARKET_MONITOR_ENABLED 或 INTRADAY_SCREENING_ENABLED"
+            "[IntradayWatch] No intraday task is enabled"
         )
         return 2
 
@@ -401,15 +400,15 @@ def run_intraday_watch_loop(
     coordinator = coordinator_cls(**coordinator_kwargs)
 
     logger.info(
-        "[IntradayWatch] 盘中墙钟调度已启动；每30秒检查一次到期时间槽"
+        "[IntradayWatch] Scheduler started with 30-second polling"
     )
     while not stopper.is_set():
         result = coordinator.tick()
         executed = result.get("executed") or []
         if executed:
-            logger.info("[IntradayWatch] 已触发时间槽任务: %s", ",".join(executed))
+            logger.info("[IntradayWatch] Scheduled tasks triggered: %s", ",".join(executed))
         if stopper.wait(30):
             break
 
-    logger.info("[IntradayWatch] 独立盯盘已停止")
+    logger.info("[IntradayWatch] Watch stopped")
     return 0

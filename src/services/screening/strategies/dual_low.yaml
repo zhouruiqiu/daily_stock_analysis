@@ -8,6 +8,7 @@ version: "1.2"
 category: value
 tags: [value, defensive, low_valuation, dynamic_signal]
 evaluation_profile: {cohort: preopen_previous_close, risk_tier: low, max_position_pct: 0.10}
+analysis_skills: [rsi_mean_reversion, expectation_repricing]
 style:
   risk_profile: defensive
   holding_period: watchlist

@@ -14,6 +14,7 @@ from typing import Optional, List, Any, Dict, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from api.v1.schemas.market_phase import MarketPhaseSummary
+from api.v1.schemas.research_artifact import ResearchArtifact
 from src.schemas.decision_action import DecisionAction
 
 
@@ -51,7 +52,11 @@ class HistoryItem(BaseModel):
         description="本次分析市场阶段低敏摘要",
     )
     created_at: Optional[str] = Field(None, description="创建时间")
-    
+    asset_type: Optional[Literal["stock", "index"]] = Field(
+        None,
+        description="后端权威资产类型（stock/index）；由持久化代码经 parser 生成。旧客户端与 market review 可缺省。",
+    )
+
     model_config = ConfigDict(json_schema_extra={
         "example": {
             "id": 1234,
@@ -68,12 +73,12 @@ class HistoryItem(BaseModel):
 
 class HistoryListResponse(BaseModel):
     """历史记录列表响应"""
-    
+
     total: int = Field(..., description="总记录数")
     page: int = Field(..., description="当前页码")
     limit: int = Field(..., description="每页数量")
     items: List[HistoryItem] = Field(default_factory=list, description="记录列表")
-    
+
     model_config = ConfigDict(json_schema_extra={
         "example": {
             "total": 100,
@@ -136,7 +141,7 @@ class ReportMeta(BaseModel):
     stock_code: str = Field(..., description="股票代码")
     stock_name: Optional[str] = Field(None, description="股票名称")
     report_type: Optional[str] = Field(None, description="报告类型")
-    report_language: Optional[str] = Field(None, description="报告输出语言（zh/en）")
+    report_language: Optional[str] = Field(None, description="报告输出语言（zh/en/ko）")
     created_at: Optional[str] = Field(None, description="创建时间")
     current_price: Optional[float] = Field(None, description="分析时股价")
     change_pct: Optional[float] = Field(None, description="分析时涨跌幅(%)")
@@ -148,11 +153,15 @@ class ReportMeta(BaseModel):
         None,
         description="本次分析市场阶段低敏摘要",
     )
+    asset_type: Optional[Literal["stock", "index"]] = Field(
+        None,
+        description="后端权威资产类型（stock/index）；指数报告用于隐藏 stock-only 自选操作。market review 与旧客户端可缺省。",
+    )
 
 
 class ReportSummary(BaseModel):
     """报告概览区"""
-    
+
     analysis_summary: Optional[str] = Field(None, description="关键结论")
     operation_advice: Optional[str] = Field(None, description="操作建议")
     action: Optional[DecisionAction] = Field(None, description="结构化建议动作 taxonomy")
@@ -167,7 +176,7 @@ class ReportSummary(BaseModel):
 
 class ReportStrategy(BaseModel):
     """策略点位区"""
-    
+
     ideal_buy: Optional[str] = Field(None, description="理想买入价")
     secondary_buy: Optional[str] = Field(None, description="第二买入价")
     stop_loss: Optional[str] = Field(None, description="止损价")
@@ -198,6 +207,9 @@ class AnalysisContextPackOverviewBlock(BaseModel):
         "fetch_failed",
     ] = Field(..., description="数据块质量状态")
     source: Optional[str] = Field(None, description="数据来源")
+    timestamp: Optional[str] = Field(None, description="上下文原始时间，可能为抓取时间")
+    provider_timestamp: Optional[str] = Field(None, description="来源记录的观测时间")
+    fetched_at: Optional[str] = Field(None, description="数据抓取时间，不代表观测时间")
     warnings: List[str] = Field(default_factory=list, description="数据块告警码")
     missing_reasons: List[str] = Field(default_factory=list, description="缺失原因")
 
@@ -250,12 +262,43 @@ class AnalysisContextPackOverview(BaseModel):
     metadata: AnalysisContextPackOverviewMetadata = Field(default_factory=AnalysisContextPackOverviewMetadata)
 
 
+class StrategyConsensusSummary(BaseModel):
+    """多策略共识摘要条（issue #2071 轻量表达）
+
+    仅暴露多/空/中性观点分布与共识度提示；内部合成结构
+    （weighted_score / raw confidence / deliberation / revision_projection）
+    刻意不出现在该契约中。
+    """
+
+    bull_count: int = Field(..., ge=0, description="看多观点数")
+    bear_count: int = Field(..., ge=0, description="看空观点数")
+    neutral_count: int = Field(..., ge=0, description="中性观点数")
+    total_count: int = Field(..., ge=0, description="有效观点总数")
+    consensus_level: Literal["high", "medium", "low", "insufficient", "unknown"] = Field(
+        ...,
+        description="共识度等级",
+    )
+    conflict_count: int = Field(..., ge=0, description="检测到的策略分歧数")
+    conflict_severity: Literal["none", "low", "medium", "high", "unknown"] = Field(
+        ...,
+        description="最高分歧严重度",
+    )
+
+
 class ReportDetails(BaseModel):
     """报告详情区"""
-    
+
     news_content: Optional[str] = Field(None, description="新闻摘要")
+    empty_news_disclosure: Optional[str] = Field(
+        None,
+        description="新闻检索未执行或零命中时的用户可见披露",
+    )
     raw_result: Optional[Any] = Field(None, description="原始分析结果（JSON）")
     context_snapshot: Optional[Any] = Field(None, description="分析时上下文快照（JSON）")
+    strategy_consensus: Optional[StrategyConsensusSummary] = Field(
+        None,
+        description="多策略共识摘要条（仅有 synthesis 数据时出现，默认部署为 None）",
+    )
     analysis_context_pack_overview: Optional[AnalysisContextPackOverview] = Field(
         None,
         description="本次分析输入上下文包低敏摘要",
@@ -297,6 +340,10 @@ class AnalysisReport(BaseModel):
     summary: ReportSummary = Field(..., description="概览区")
     strategy: Optional[ReportStrategy] = Field(None, description="策略点位区")
     details: Optional[ReportDetails] = Field(None, description="详情区")
+    structured_report: Optional[ResearchArtifact] = Field(
+        None,
+        description="结构化研究产物，供看板、个股研究页、监控和 Copilot 复用",
+    )
 
     model_config = ConfigDict(json_schema_extra={
         "example": {
@@ -362,6 +409,10 @@ class StockBarItem(BaseModel):
         None,
         description="最新分析市场阶段低敏摘要",
     )
+    asset_type: Optional[Literal["stock", "index"]] = Field(
+        None,
+        description="后端权威资产类型（stock/index）；由持久化代码经 parser 生成。旧客户端可缺省。",
+    )
     model_config = ConfigDict(json_schema_extra={
         "example": {
             "id": 1234,
@@ -382,6 +433,51 @@ class StockBarResponse(BaseModel):
 
     total: int = Field(..., description="不重复个股数")
     items: List[StockBarItem] = Field(default_factory=list, description="个股列表")
+
+
+class DailyHistoryItem(BaseModel):
+    """当日每股最新分析轻量条目（首页历史区日期回看，issue #1661）。
+
+    列表轻量化（维护者 spec 1）：价位字段（ideal_buy 等）一律放在按 ID
+    的报告详情里，有值再展示。
+    """
+
+    id: int = Field(..., description="该股当日最新一条分析记录的主键 ID（点行下钻用）")
+    code: str = Field(..., description="展示用股票代码（经 parser 规范化）")
+    name: str = Field("", description="股票名称")
+    report_type: str = Field("", description="报告类型")
+    sentiment_score: Optional[int] = Field(None, description="情绪评分（历史数据可能超出 0-100，读取时不约束）")
+    sentiment_label: Optional[str] = Field(
+        None,
+        description="本地化情绪标签（由 sentiment_score 阈值得出；score 缺失时为 null）",
+    )
+    operation_advice: Optional[str] = Field(None, description="操作建议")
+    action: Optional[DecisionAction] = Field(None, description="结构化建议动作 taxonomy")
+    action_label: Optional[str] = Field(None, description="建议动作展示标签")
+    trend_prediction: Optional[str] = Field(None, description="趋势预测")
+    is_latest: bool = Field(
+        ...,
+        description="是否为该股票（含全部代码变体）全局最新一条分析；False 表示已被更新分析取代（前端展示「已有更新」）",
+    )
+    analysis_count: int = Field(
+        1,
+        ge=1,
+        description="该股当日（北京时间分析生成日）分析份数；>1 表示同股同日多份报告",
+    )
+    created_at: str = Field("", description="创建时间（含时区偏移的 ISO 字符串）")
+
+
+class DailyHistoryListResponse(BaseModel):
+    """按日历史分析列表响应（issue #1661）。
+
+    日期口径：北京时间（Asia/Shanghai）的分析生成日期；同股同日多份分析
+    时每只股票只出最新一行（analysis_count 标注份数）。
+    """
+
+    total: int = Field(..., description="规范化合并后的股票总数")
+    page: int = Field(..., description="当前页码")
+    limit: int = Field(..., description="每页数量")
+    items: List[DailyHistoryItem] = Field(default_factory=list, description="当日每股最新分析列表")
 
 
 class WatchlistRequest(BaseModel):

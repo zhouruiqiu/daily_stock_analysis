@@ -22,3 +22,4 @@ from .telegram_sender import TelegramSender
 from .wechat_sender import WechatSender, WECHAT_IMAGE_MAX_BYTES
 from .wechat_work_app_sender import WechatWorkAppSender
 from .dingtalk_sender import DingtalkSender
+from .wecom_aibot_sender import WecomAibotSender

@@ -231,7 +231,7 @@ class IntradaySessionCoordinator:
                     if stats.get("event_count"):
                         result["executed"].append("digest")
                         logger.info(
-                            "[IntradaySession] %s 简报已处理 %s 条事件（sent=%s）",
+                            "[IntradaySession] %s digest processed %s events (sent=%s)",
                             current_time,
                             stats.get("event_count"),
                             stats.get("sent"),

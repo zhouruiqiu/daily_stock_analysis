@@ -19,30 +19,39 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import ContextVar
+from functools import partial
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, is_dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from data_provider.board_rankings import is_broad_hotspot_board
 from src.config import Config, get_configured_llm_models, normalize_llm_channel_api_surface
 from src.services.screening import REFERENCE_PROJECT, REFERENCE_REVISION, __version__ as SCREENING_VERSION
 from src.services.screening import hotspot as screening_hotspot
-from src.services.screening.config import Config as ScreeningPipelineConfig
+from src.services.screening.config import (
+    Config as ScreeningPipelineConfig,
+    get_screening_env,
+    resolve_screening_env,
+    screening_runtime_env,
+)
 from src.services.screening.pipeline import screen as run_screening_pipeline
 from src.services.screening.source_guard import parse_source_timeout_seconds
 from src.services.screening.strategy import list_strategies as load_screening_strategies
 from src.storage import DatabaseManager
+from src.utils.data_processing import (
+    normalize_non_finite_json_values as _remove_non_finite_json_values,
+)
 
 logger = logging.getLogger(__name__)
 
 SCREENING_MANAGED_LITELLM_PROVIDERS = frozenset({"gemini", "vertex_ai", "anthropic", "openai", "deepseek"})
 SCREENING_CONTRACT_VERSION = "1"
-_SCREENING_RUNTIME_ENV_LOCK = threading.RLock()
 DSA_ENRICHMENT_MAX_CANDIDATES = 3
 DSA_PRE_RANK_CONTEXT_MAX_CANDIDATES = 3
 DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER = 2
@@ -57,6 +66,7 @@ DSA_SCREENING_HOTSPOT_HISTORY_PATH = DSA_SCREENING_DATA_DIR / "hotspot.history.j
 DSA_SCREENING_MIN_HOTSPOT_CACHE_COUNT = 3
 DSA_SCREENING_HOTSPOT_DETAIL_CACHE_TTL_SECONDS = 30 * 60
 DSA_SCREENING_HOTSPOT_EVENT_SUMMARY_MAX_CHARS = 90
+DSA_SCREENING_WHY_NOW_MAX_AGE_DAYS = 30
 DSA_SCREENING_HOTSPOT_PREFETCH_DETAIL_COUNT = 8
 DSA_SCREENING_HOTSPOT_CALL_TIMEOUT_SECONDS = 8
 DSA_SCREENING_HOTSPOT_SEARCH_TIMEOUT_SECONDS = 12
@@ -80,16 +90,10 @@ DSA_SCREENING_HOTSPOT_CONNECTIVITY_ERROR_MARKERS = (
 _DSA_FETCHER_MANAGER_LOCK = threading.RLock()
 _DSA_FETCHER_MANAGER: Any = None
 _FUNDAMENTAL_BLOCKS = ("valuation", "growth", "earnings", "institution", "capital_flow", "boards")
-_SCREENING_LITELLM_COMPLETION_ROUTES: ContextVar[Optional[Tuple[Dict[str, Any], ...]]] = ContextVar(
-    "screening_litellm_completion_routes",
-    default=None,
-)
 _DSA_HOTSPOT_CALL_DEADLINE: ContextVar[Optional[float]] = ContextVar(
     "dsa_hotspot_call_deadline",
     default=None,
 )
-_SCREENING_LITELLM_COMPLETION_ATTR = "_screening_litellm_completion_bridge"
-_SCREENING_LITELLM_COMPLETION_LOCK = threading.Lock()
 
 
 def _safe_float(value: Any) -> Optional[float]:
@@ -108,21 +112,21 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _resolve_screening_data_dir() -> Path:
-    configured = _env_text(os.getenv("SCREENING_DATA_DIR"))
+def _resolve_screening_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    configured = _env_text(get_screening_env(env).get("SCREENING_DATA_DIR"))
     if configured:
         return Path(configured)
     return DSA_SCREENING_DATA_DIR
 
 
 def _screening_hotspot_cache_path() -> Path:
-    if _env_text(os.getenv("SCREENING_DATA_DIR")):
+    if _env_text(get_screening_env().get("SCREENING_DATA_DIR")):
         return _resolve_screening_data_dir() / "hotspots.json"
     return DSA_SCREENING_HOTSPOT_CACHE_PATH
 
 
 def _screening_hotspot_history_path() -> Path:
-    if _env_text(os.getenv("SCREENING_DATA_DIR")):
+    if _env_text(get_screening_env().get("SCREENING_DATA_DIR")):
         return _resolve_screening_data_dir() / "hotspot.history.jsonl"
     return DSA_SCREENING_HOTSPOT_HISTORY_PATH
 
@@ -372,7 +376,6 @@ def _build_hotspot_event_routes_from_search(topic: str) -> _HotspotSearchAugment
 
     if not bool(getattr(response, "success", False)):
         return _HotspotSearchAugmentation(routes=[], status="unavailable")
-    today = datetime.now().date().isoformat()
     routes: List[Dict[str, Any]] = []
     for result in list(getattr(response, "results", []) or []):
         title = _env_text(getattr(result, "title", ""))
@@ -391,13 +394,20 @@ def _build_hotspot_event_routes_from_search(topic: str) -> _HotspotSearchAugment
         )
         if not description:
             continue
-        date = _extract_date_text(published) or _extract_date_text(description) or today
+        # Never fabricate a date for news without one. When neither the
+        # provider date nor the description carries a parseable date, keep
+        # the date fields empty and mark the route as date-unknown so the
+        # UI/API can display "日期未知" instead of pretending the event
+        # happened today.
+        date = _extract_date_text(published) or _extract_date_text(description)
+        date_unknown = not date
         routes.append({
             "title": _truncate_text(title, 48) or "消息催化",
             "description": description,
             "source": source,
             "date": date,
             "published_at": published or date,
+            "date_unknown": date_unknown,
             "url": url,
             "search_result": True,
         })
@@ -874,6 +884,10 @@ class ScreeningStrategyResponse(BaseModel):
     market_scope: List[str] = Field(default_factory=list)
     market: str = ""
     analysis_skills: List[str] = Field(default_factory=list)
+    requires_daily_features: bool = False
+    active_filters: List[str] = Field(default_factory=list)
+    factor_weights: Dict[str, float] = Field(default_factory=dict)
+    style: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ScreeningService:
@@ -1221,6 +1235,7 @@ class ScreeningService:
         _ensure_supported_market(market)
         _ensure_supported_strategy(strategy)
 
+        candidate_context_cache: Dict[str, Dict[str, Any]] = {}
         try:
             raw = _call_screening_screen(
                 strategy,
@@ -1229,6 +1244,7 @@ class ScreeningService:
                 self.config,
                 selection_seed=selection_seed,
                 progress_callback=progress_callback,
+                candidate_context_cache=candidate_context_cache,
             )
         except ValueError as exc:
             raise HTTPException(
@@ -1253,14 +1269,32 @@ class ScreeningService:
             raw_data = {"candidates": raw_data}
         raw_data = _remove_non_finite_json_values(raw_data)
 
-        candidates = _normalize_candidates(raw_data)
+        strategy_factor_weights = _strategy_factor_weights(
+            strategy,
+            effective_weights=raw_data.get("effective_factor_weights"),
+        )
+        strategy_analysis_skills = _strategy_analysis_skills(
+            raw_data.get("strategy") or strategy,
+            raw_data=raw_data,
+        )
+        candidates = _normalize_candidates(
+            raw_data,
+            factor_weights=strategy_factor_weights,
+        )
         selected = candidates[:max_results]
         _emit_screening_progress(
             progress_callback,
             92,
             "正在补充入选股票的新闻与事件",
         )
-        selected, dsa_enrichment = _enrich_candidates_with_dsa(selected)
+        selected, dsa_enrichment = _enrich_candidates_with_dsa(selected, candidate_context_cache=candidate_context_cache)
+        selected = [
+            _attach_candidate_explanations(
+                candidate,
+                factor_weights=strategy_factor_weights,
+            )
+            for candidate in selected
+        ]
         warnings = _collect_screening_warning_messages(raw_data)
         response = {
             "enabled": True,
@@ -1268,6 +1302,10 @@ class ScreeningService:
             "candidate_count": len(selected),
             "run_id": raw_data.get("run_id") or uuid.uuid4().hex,
             "strategy": raw_data.get("strategy") or strategy,
+            "strategy_version": raw_data.get("strategy_version") or "",
+            "strategy_category": raw_data.get("strategy_category") or "",
+            "analysis_skills": strategy_analysis_skills,
+            "effective_factor_weights": _valid_nonnegative_factor_weights(raw_data.get("effective_factor_weights")),
             "market": raw_data.get("market") or market,
             "snapshot_count": raw_data.get("snapshot_count"),
             "snapshot_source": raw_data.get("snapshot_source") or "",
@@ -1525,19 +1563,20 @@ def _get_screening_status_snapshot() -> Tuple[Dict[str, Any], bool, Optional[Dic
 
 def _get_screening_source_health_snapshot() -> Dict[str, Any]:
     health: Dict[str, Any] = {}
-    for module_name, key, function_name in (
-        ("src.services.screening.snapshot", "snapshot", "snapshot_source_health_snapshot"),
-        ("src.services.screening.daily", "daily", "daily_source_health_snapshot"),
-    ):
-        try:
-            module = importlib.import_module(module_name)
-            snapshot_func = getattr(module, function_name, None)
-            if callable(snapshot_func):
-                snapshot = _remove_non_finite_json_values(_to_plain(snapshot_func()))
-                if snapshot:
-                    health[key] = snapshot
-        except Exception as exc:
-            logger.debug("Screening %s source health snapshot unavailable: %s", key, exc)
+    with screening_runtime_env(resolve_screening_env()):
+        for module_name, key, function_name in (
+            ("src.services.screening.snapshot", "snapshot", "snapshot_source_health_snapshot"),
+            ("src.services.screening.daily", "daily", "daily_source_health_snapshot"),
+        ):
+            try:
+                module = importlib.import_module(module_name)
+                snapshot_func = getattr(module, function_name, None)
+                if callable(snapshot_func):
+                    snapshot = _remove_non_finite_json_values(_to_plain(snapshot_func()))
+                    if snapshot:
+                        health[key] = snapshot
+            except Exception as exc:
+                logger.debug("Screening %s source health snapshot unavailable: %s", key, exc)
     return health
 
 
@@ -1634,6 +1673,32 @@ def _normalize_strategy(raw: Any) -> Dict[str, Any]:
     )
     name = str(item.get("display_name") or item.get("name") or item.get("title") or strategy_id)
     category = str(item.get("category") or item.get("tag") or "")
+    raw_weights = item.get("factor_weights") or item.get("factorWeights") or {}
+    parsed_weights: Dict[str, float] = {}
+    if isinstance(raw_weights, dict):
+        for k, v in raw_weights.items():
+            if isinstance(v, bool):
+                continue
+            key_str = str(k or "").strip()
+            num = _safe_float(v)
+            if key_str and num is not None and num >= 0:
+                parsed_weights[key_str] = num
+    total_weight = sum(parsed_weights.values())
+    factor_weights: Dict[str, float] = (
+        {k: v / total_weight for k, v in parsed_weights.items() if v > 0}
+        if total_weight > 0
+        else {}
+    )
+
+    raw_style = _to_plain(item.get("style"))
+    style: Dict[str, Any] = {}
+    if isinstance(raw_style, dict):
+        style = dict(raw_style)
+        if "market_regime" in style:
+            style["market_regime"] = _list_text_values(style.get("market_regime"))
+        elif "marketRegime" in style:
+            style["market_regime"] = _list_text_values(style.pop("marketRegime"))
+
     return _strategy_model(
         id=strategy_id,
         name=name,
@@ -1647,6 +1712,14 @@ def _normalize_strategy(raw: Any) -> Dict[str, Any]:
         analysis_skills=_list_text_values(
             item.get("analysis_skills") or item.get("analysisSkills")
         ),
+        requires_daily_features=bool(
+            item.get("requires_daily_features") or item.get("requiresDailyFeatures")
+        ),
+        active_filters=_list_text_values(
+            item.get("active_filters") or item.get("activeFilters")
+        ),
+        factor_weights=factor_weights,
+        style=style,
     )
 
 
@@ -1733,48 +1806,32 @@ def _call_screening_screen(
     *,
     selection_seed: str = "",
     progress_callback: Callable[[int, str], None] | None = None,
+    candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Any:
-    # Environment bridging is process-global, so keep it brief: materialize an
-    # immutable pipeline config while holding the lock, then release it before
-    # any network or LLM work. Hotspot refreshes can then run alongside screening.
-    with _screening_runtime_env(config, max_results=max_results):
-        pipeline_config = ScreeningPipelineConfig.from_env()
-        pipeline_context = _build_screening_context(config, max_results=max_results)
-
-    daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
-    with _screening_litellm_headers(config):
-        return run_screening_pipeline(
-            strategy,
-            market=market,
-            max_output=max_results,
-            use_llm=True,
-            selection_seed=selection_seed,
-            context=pipeline_context,
-            config=pipeline_config,
-            progress_callback=progress_callback,
-            daily_history_fetcher=daily_history_fetcher,
+    pipeline_config = ScreeningPipelineConfig.from_env(
+        overrides=_build_screening_runtime_env(config, max_results=max_results),
+    )
+    with screening_runtime_env(pipeline_config.runtime_env):
+        pipeline_context = _build_screening_context(
+            config,
+            max_results=max_results,
+            include_news=pipeline_config.has_llm_config(),
+            candidate_context_cache=candidate_context_cache,
         )
 
-
-@contextmanager
-def _screening_runtime_env(config: Config, *, max_results: Optional[int] = None) -> Iterator[None]:
-    updates = _build_screening_runtime_env(config, max_results=max_results)
-    if not updates:
-        yield
-        return
-
-    sentinel = object()
-    with _SCREENING_RUNTIME_ENV_LOCK:
-        previous = {key: os.environ.get(key, sentinel) for key in updates}
-        os.environ.update(updates)
-        try:
-            yield
-        finally:
-            for key, value in previous.items():
-                if value is sentinel:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value  # type: ignore[assignment]
+        daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
+        with _screening_litellm_headers(config):
+            return run_screening_pipeline(
+                strategy,
+                market=market,
+                max_output=max_results,
+                use_llm=True,
+                selection_seed=selection_seed,
+                context=pipeline_context,
+                config=pipeline_config,
+                progress_callback=progress_callback,
+                daily_history_fetcher=daily_history_fetcher,
+            )
 
 
 def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]:
@@ -1786,6 +1843,7 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
     """
     try:
         daily_module = importlib.import_module("src.services.screening.daily")
+        from pandas import isna
     except Exception:
         return None
 
@@ -1802,6 +1860,7 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
         cache_dir: str | Path | None = None,
         cache_ttl_seconds: float | None = None,
     ) -> Any:
+        stale_dsa_history = None
         try:
             dsa_df, dsa_source = get_dsa_daily_history(code, lookback_days=lookback_days)
             normalized = _normalize_dsa_daily_history(dsa_df)
@@ -1818,7 +1877,13 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
                 normalized.attrs["daily_source_order_notes"] = []
                 normalized.attrs["source_errors"] = []
                 normalized.attrs["daily_source_health"] = {}
-                if cache_dir is not None:
+                if daily_module.daily_history_is_stale(normalized, code=normalized_code):
+                    normalized.attrs["daily_stale"] = True
+                    if not isna(daily_module._latest_daily_bar_date(normalized, code=normalized_code)):
+                        stale_dsa_history = normalized
+                    else:
+                        raise ValueError("invalid daily session")
+                elif cache_dir is not None:
                     cache_path_builder = getattr(daily_module, "_daily_history_cache_path", None)
                     cache_writer = getattr(daily_module, "_write_daily_history_cache", None)
                     if callable(cache_path_builder) and callable(cache_writer):
@@ -1835,7 +1900,8 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
                             source=source,
                             lookback_days=int(lookback_days),
                         )
-                return normalized
+                if stale_dsa_history is None:
+                    return normalized
         except Exception as exc:
             logger.warning(
                 "Screening DSA daily history fetch failed for %s; falling back to Screening source %s: %s",
@@ -1843,31 +1909,64 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
                 source,
                 exc,
             )
-        return original_fetch(
-            code,
-            lookback_days=lookback_days,
-            source=source,
-            retries=retries,
-            cache_dir=cache_dir,
-            cache_ttl_seconds=cache_ttl_seconds,
-        )
+        try:
+            native_history = original_fetch(
+                code,
+                lookback_days=lookback_days,
+                source=source,
+                retries=retries,
+                cache_dir=cache_dir,
+                cache_ttl_seconds=cache_ttl_seconds,
+            )
+            if (
+                stale_dsa_history is not None
+                and daily_module.daily_history_is_stale(native_history, code=code)
+                and not (
+                    isna(daily_module._latest_daily_bar_date(stale_dsa_history, code=code))
+                    or daily_module._latest_daily_bar_date(native_history, code=code)
+                    > daily_module._latest_daily_bar_date(stale_dsa_history, code=code)
+                )
+            ):
+                for key in ("source_errors", "daily_source_order", "daily_source_order_notes", "daily_source_health"):
+                    if key in native_history.attrs:
+                        stale_dsa_history.attrs[key] = native_history.attrs[key]
+                return stale_dsa_history
+            return native_history
+        except RuntimeError as exc:
+            if stale_dsa_history is None:
+                raise
+            metadata = getattr(exc, "daily_metadata", {})
+            stale_dsa_history.attrs.update(metadata)
+            if "source_errors" not in metadata:
+                stale_dsa_history.attrs["source_errors"] = [str(exc)]
+            logger.warning("Screening uses stale DSA daily history for %s: %s", code, exc)
+            return stale_dsa_history
 
     return fetch_daily_history_with_dsa
 
 
-def _resolve_screening_snapshot_source_priority(config: Config) -> str:
-    token = _env_text(getattr(config, "tushare_token", None) or os.getenv("TUSHARE_TOKEN"))
+def _resolve_screening_snapshot_source_priority(
+    config: Config,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> str:
+    resolved_env = base_env if base_env is not None else resolve_screening_env()
+    token = _env_text(
+        getattr(config, "tushare_token", None)
+        or resolved_env.get("TUSHARE_TOKEN")
+        or resolved_env.get("TUSHARE_API_TOKEN")
+    )
     if token:
         return DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY_WITH_TUSHARE
     return DSA_SCREENING_SNAPSHOT_SOURCE_PRIORITY
 
 
 def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] = None) -> Dict[str, str]:
-    # Bridge runtime only: only inject resolved DSA values for this request/process scope.
-    # User .env/config is never rewritten here; unset channels/models are not silently migrated.
+    # Resolve DSA overrides for the request-local configuration snapshot.
     # 与 LiteLLM provider/model、openai-compatible `api_base` 与 headers 注入语义保持一致，
     # 参见 https://docs.litellm.ai/docs/providers 与
     # https://docs.litellm.ai/docs/proxy/configs#the-model_list-key
+    base_env = resolve_screening_env()
     env: Dict[str, str] = {}
 
     def put(key: str, value: Any) -> None:
@@ -1876,7 +1975,7 @@ def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] =
             env[key] = text
 
     def put_default(key: str, value: Any) -> None:
-        if os.getenv(key) not in (None, ""):
+        if base_env.get(key) not in (None, ""):
             return
         put(key, value)
 
@@ -1935,8 +2034,8 @@ def _build_screening_runtime_env(config: Config, *, max_results: Optional[int] =
     put_default("LLM_CANDIDATE_CONTEXT_PROVIDERS", DSA_SCREENING_CANDIDATE_CONTEXT_PROVIDERS)
     put_default("LLM_CANDIDATE_MULTIPLIER", str(DSA_SCREENING_LLM_CANDIDATE_MULTIPLIER))
     put_default("LLM_MAX_CANDIDATES", str(_resolve_dsa_llm_max_candidates(max_results)))
-    put_default("SNAPSHOT_SOURCE_PRIORITY", _resolve_screening_snapshot_source_priority(config))
-    screening_data_dir = _resolve_screening_data_dir()
+    put_default("SNAPSHOT_SOURCE_PRIORITY", _resolve_screening_snapshot_source_priority(config, base_env=base_env))
+    screening_data_dir = _resolve_screening_data_dir(base_env)
     put_default("SCREENING_DATA_DIR", str(screening_data_dir))
     put_default("SCREENING_FALLBACK_SNAPSHOT_PATH", str(screening_data_dir / "snapshot.last_good.json"))
     put_default("SCREENING_DAILY_HISTORY_CACHE_DIR", str(screening_data_dir / "daily_history"))
@@ -1950,7 +2049,7 @@ def _resolve_hotspot_provider(provider: str) -> Tuple[str, Any]:
         return requested, DsaEastMoneyHotspotProvider()
     if requested:
         return requested, requested
-    configured = (os.getenv("INDUSTRY_PROVIDER") or "").strip()
+    configured = (get_screening_env().get("INDUSTRY_PROVIDER") or "").strip()
     if configured.lower() == "akshare":
         return configured, DsaEastMoneyHotspotProvider()
     if configured:
@@ -1976,46 +2075,6 @@ class DsaEastMoneyHotspotProvider:
         "fid": "f12",
         "fields": "f2,f3,f4,f12,f13,f14,f104,f105,f128,f136,f140,f141,f207",
     }
-    _BROAD_BOARD_KEYWORDS = (
-        "融资融券",
-        "深股通",
-        "沪股通",
-        "创业板",
-        "昨日",
-        "机构重仓",
-        "富时罗素",
-        "MSCI",
-        "标普",
-        "上证",
-        "深证",
-        "中证",
-        "HS300",
-        "证金",
-        "QFII",
-        "基金",
-        "转融券",
-        "预增",
-        "预盈",
-        "亏损",
-        "低价",
-        "小盘股",
-        "中盘股",
-        "百元股",
-        "破发",
-        "破增发",
-        "趋势股",
-        "广东板块",
-        "江苏板块",
-        "浙江板块",
-        "上海板块",
-        "深圳特区",
-        "央国企",
-        "国企改革",
-        "专精特新",
-        "其他",
-        "Ⅱ",
-        "Ⅲ",
-    )
     _CHANGE_EVENT_LABELS = {
         4: "快速拉升",
         8: "快速回落",
@@ -2387,7 +2446,7 @@ class DsaEastMoneyHotspotProvider:
         rows = []
         for index, row in df.iterrows():
             topic = _env_text(row.get("板块名称"))
-            if not topic or self._is_broad_board(topic):
+            if not topic or is_broad_hotspot_board(topic):
                 continue
             change_pct = _safe_float(row.get("涨跌幅"))
             event_count = int(_safe_float(row.get("板块异动总次数")) or 0)
@@ -2439,9 +2498,6 @@ class DsaEastMoneyHotspotProvider:
         except Exception as exc:
             logger.warning("Screening hotspot board-change fetch failed; falling back to ranking/board names: %s", exc)
             return pd.DataFrame()
-
-    def _is_broad_board(self, name: str) -> bool:
-        return any(keyword in name for keyword in self._BROAD_BOARD_KEYWORDS)
 
     def _fetch_rankings(self, source: str) -> Any:
         import pandas as pd
@@ -2932,11 +2988,26 @@ class DsaEastMoneyHotspotProvider:
         return records
 
 
-def _build_screening_context(config: Config, *, max_results: Optional[int] = None) -> Dict[str, Any]:
+def _build_screening_context(
+    config: Config,
+    *,
+    max_results: Optional[int] = None,
+    include_news: bool = False,
+    candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     # context.llm.model/fallback/model_list 与 LiteLLM 路由语义保持一致，
     # 参见 https://docs.litellm.ai/docs/proxy/configs#the-model_list-key
     channels = _normalize_dsa_llm_channels(config)
     litellm_model, fallback_models = _resolve_screening_llm_models(config)
+    candidate_getter = (
+        partial(
+            get_dsa_candidate_context,
+            include_news=True,
+            mode="pre_rank_research",
+            candidate_context_cache=candidate_context_cache,
+        )
+        if include_news else get_dsa_candidate_context
+    )
     return {
         "llm": {
             "model": litellm_model,
@@ -2951,10 +3022,10 @@ def _build_screening_context(config: Config, *, max_results: Optional[int] = Non
         },
         "dsa": {
             "contract_version": "1",
-            "mode": "pre_rank_light",
+            "mode": "pre_rank_research" if include_news else "pre_rank_light",
             "max_candidates": DSA_PRE_RANK_CONTEXT_MAX_CANDIDATES,
-            "include_news": False,
-            "news_max_results": 0,
+            "include_news": include_news,
+            "news_max_results": 3 if include_news else 0,
             "capabilities": [
                 "candidate_context",
                 "daily_history",
@@ -2962,7 +3033,7 @@ def _build_screening_context(config: Config, *, max_results: Optional[int] = Non
                 "fundamental_context",
                 "stock_events",
             ],
-            "get_candidate_context": get_dsa_candidate_context,
+            "get_candidate_context": candidate_getter,
             "get_daily_history": get_dsa_daily_history,
             "get_realtime_quote": get_dsa_realtime_quote,
             "get_fundamental_context": get_dsa_fundamental_context,
@@ -2970,69 +3041,139 @@ def _build_screening_context(config: Config, *, max_results: Optional[int] = Non
     }
 
 
+def _normalize_screening_api_base(value: Any) -> str:
+    """Normalize an endpoint base URL via ``urlsplit`` for strict same-host screening header matching."""
+    from src.llm.native_resolve import normalize_endpoint_url
+
+    raw = _env_text(value)
+    if not raw:
+        return ""
+    return normalize_endpoint_url(raw)
+
+
+def _resolve_canonical_screening_api_base(
+    params: Dict[str, Any],
+    *,
+    model_info: Optional[Mapping[str, Any]] = None,
+) -> Tuple[str, bool]:
+    """Resolve one canonical base URL, flagging conflict or unresolved env refs."""
+    from src.llm.transport import find_unresolved_env_var, resolve_env_reference
+
+    if isinstance(model_info, Mapping) and str(model_info.get("_dsa_unresolved_endpoint_env") or "").strip():
+        return "", True
+
+    raw_api_base = params.get("api_base")
+    raw_base_url = params.get("base_url")
+    if find_unresolved_env_var(raw_base_url) is not None or find_unresolved_env_var(raw_api_base) is not None:
+        return "", True
+
+    resolved_api_base = resolve_env_reference(raw_api_base)
+    resolved_base_url = resolve_env_reference(raw_base_url)
+    has_explicit_base_url = "base_url" in params and raw_base_url is not None
+
+    norm_api_base = _normalize_screening_api_base(resolved_api_base)
+    norm_base_url = _normalize_screening_api_base(resolved_base_url) if has_explicit_base_url else ""
+
+    if has_explicit_base_url:
+        # Match LiteLLM 1.98.1 precedence: any non-None base_url overrides
+        # api_base (including explicit base_url=""); decline header injection
+        # whenever api_base and explicit base_url disagree.
+        if norm_api_base and norm_base_url != norm_api_base:
+            return "", True
+        return norm_base_url, False
+    return norm_api_base, False
+
+
+def _merge_screening_headers_case_insensitive(
+    injected_headers: Dict[str, Any],
+    existing_headers: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Merge injected headers with explicit caller headers without case-variant duplicates."""
+    merged: Dict[str, Any] = {}
+    lower_to_key: Dict[str, Any] = {}
+    for source in (injected_headers, existing_headers):
+        for key, value in source.items():
+            lowered = str(key).strip().lower()
+            prior_key = lower_to_key.get(lowered)
+            if prior_key is not None and prior_key != key:
+                merged.pop(prior_key, None)
+            merged[key] = value
+            lower_to_key[lowered] = key
+    return merged
+
+
+class _ScreeningHeaderTransportProxy:
+    """Context-scoped transport wrapper injecting DSA channel headers without global monkey-patching."""
+
+    def __init__(self, delegate: Any, header_routes: List[Dict[str, Any]]) -> None:
+        self._delegate = delegate
+        self._header_routes = [route.copy() for route in header_routes]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._delegate, name)
+
+    def completion(self, *args: Any, **kwargs: Any) -> Any:
+        headers = _match_screening_litellm_headers(args, kwargs, self._header_routes)
+        if headers:
+            existing_headers = kwargs.get("extra_headers")
+            if isinstance(existing_headers, dict):
+                kwargs = dict(kwargs)
+                kwargs["extra_headers"] = _merge_screening_headers_case_insensitive(
+                    headers,
+                    existing_headers,
+                )
+            elif existing_headers in (None, ""):
+                kwargs = dict(kwargs)
+                kwargs["extra_headers"] = dict(headers)
+        return self._delegate.completion(*args, **kwargs)
+
+    def create_router(self, model_list: List[Dict[str, Any]], **kwargs: Any) -> Any:
+        patched_list: List[Dict[str, Any]] = []
+        for entry in model_list or []:
+            if not isinstance(entry, dict):
+                patched_list.append(entry)
+                continue
+            raw_params = entry.get("litellm_params")
+            match_params = raw_params if isinstance(raw_params, dict) else {}
+            params = dict(raw_params) if isinstance(raw_params, dict) else {}
+            raw_info = entry.get("model_info")
+            headers = _match_screening_litellm_headers(
+                (),
+                match_params,
+                self._header_routes,
+                model_alias=entry.get("model_name"),
+                model_info=raw_info if isinstance(raw_info, Mapping) else None,
+            )
+            if headers:
+                existing_headers = params.get("extra_headers")
+                if isinstance(existing_headers, dict):
+                    params["extra_headers"] = _merge_screening_headers_case_insensitive(
+                        headers,
+                        existing_headers,
+                    )
+                elif existing_headers in (None, ""):
+                    params["extra_headers"] = dict(headers)
+            copied = dict(entry)
+            copied["litellm_params"] = params
+            patched_list.append(copied)
+        return self._delegate.create_router(patched_list, **kwargs)
+
+
 @contextmanager
 def _screening_litellm_headers(config: Config) -> Iterator[None]:
+    from src.llm.transport import get_transport_for_config, use_transport
+
     header_routes = _build_screening_litellm_header_routes(config)
+    active = get_transport_for_config(config)
+    base_transport = active._delegate if isinstance(active, _ScreeningHeaderTransportProxy) else active
     if not header_routes:
-        yield
-        return
-
-    try:
-        litellm_module = importlib.import_module("litellm")
-    except Exception:
-        yield
-        return
-
-    completion = getattr(litellm_module, "completion", None)
-    if not callable(completion):
-        yield
-        return
-
-    bridge_completion = getattr(completion, _SCREENING_LITELLM_COMPLETION_ATTR, None)
-    if bridge_completion:
-        token = _SCREENING_LITELLM_COMPLETION_ROUTES.set(
-            tuple(route.copy() for route in header_routes),
-        )
-        try:
+        with use_transport(base_transport):
             yield
-        finally:
-            _SCREENING_LITELLM_COMPLETION_ROUTES.reset(token)
         return
 
-    original_completion = completion
-
-    def completion_with_dsa_headers(*args: Any, **kwargs: Any) -> Any:
-        routes = _SCREENING_LITELLM_COMPLETION_ROUTES.get()
-        if routes:
-            headers = _match_screening_litellm_headers(args, kwargs, routes)
-            if headers:
-                existing_headers = kwargs.get("extra_headers")
-                if isinstance(existing_headers, dict):
-                    merged_headers = dict(headers)
-                    merged_headers.update(existing_headers)
-                    kwargs = dict(kwargs)
-                    kwargs["extra_headers"] = merged_headers
-                elif existing_headers in (None, ""):
-                    kwargs = dict(kwargs)
-                    kwargs["extra_headers"] = dict(headers)
-        return original_completion(*args, **kwargs)
-
-    setattr(completion_with_dsa_headers, _SCREENING_LITELLM_COMPLETION_ATTR, True)
-    setattr(completion_with_dsa_headers, "_screening_litellm_completion_original", original_completion)
-    completion_with_dsa_headers.__name__ = "completion_with_dsa_headers"
-
-    if completion is not completion_with_dsa_headers:
-        with _SCREENING_LITELLM_COMPLETION_LOCK:
-            if not getattr(getattr(litellm_module, "completion", None), _SCREENING_LITELLM_COMPLETION_ATTR, False):
-                setattr(litellm_module, "completion", completion_with_dsa_headers)
-
-    token = _SCREENING_LITELLM_COMPLETION_ROUTES.set(
-        tuple(route.copy() for route in header_routes),
-    )
-    try:
+    proxy = _ScreeningHeaderTransportProxy(base_transport, header_routes)
+    with use_transport(proxy):
         yield
-    finally:
-        _SCREENING_LITELLM_COMPLETION_ROUTES.reset(token)
 
 
 def _build_screening_litellm_model_list(config: Config, channels: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -3065,18 +3206,31 @@ def _channel_litellm_model_list(channels: List[Dict[str, Any]]) -> List[Dict[str
 
 
 def _build_screening_litellm_header_routes(config: Config) -> List[Dict[str, Any]]:
+    from src.llm.transport import resolve_litellm_params_env
+
     channels = _normalize_dsa_llm_channels(config)
     model_list = _build_screening_litellm_model_list(config, channels)
     routes: List[Dict[str, Any]] = []
+    has_any_headers = False
     for entry in model_list:
         if not isinstance(entry, dict):
             continue
-        params = entry.get("litellm_params") or {}
-        if not isinstance(params, dict):
+        raw_params = entry.get("litellm_params") or {}
+        if not isinstance(raw_params, dict):
             continue
-        headers = params.get("extra_headers")
-        if not isinstance(headers, dict) or not headers:
+        raw_info = entry.get("model_info")
+        model_info = raw_info if isinstance(raw_info, Mapping) else None
+        canonical_base, has_conflict = _resolve_canonical_screening_api_base(
+            raw_params,
+            model_info=model_info,
+        )
+        if has_conflict:
             continue
+        params = resolve_litellm_params_env(raw_params)
+        raw_headers = params.get("extra_headers")
+        headers = dict(raw_headers) if isinstance(raw_headers, dict) and raw_headers else {}
+        if headers:
+            has_any_headers = True
         model_names = _dedupe_strings([
             entry.get("model_name"),
             params.get("model"),
@@ -3087,10 +3241,12 @@ def _build_screening_litellm_header_routes(config: Config) -> List[Dict[str, Any
             {
                 "models": model_names,
                 "api_key": _env_text(params.get("api_key")),
-                "api_base": _env_text(params.get("api_base") or params.get("base_url")),
-                "extra_headers": dict(headers),
+                "api_base": canonical_base,
+                "extra_headers": headers,
             }
         )
+    if not has_any_headers:
+        return []
     return routes
 
 
@@ -3098,27 +3254,54 @@ def _match_screening_litellm_headers(
     args: Tuple[Any, ...],
     kwargs: Dict[str, Any],
     routes: List[Dict[str, Any]],
+    *,
+    model_alias: Any = None,
+    model_info: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
+    from src.llm.transport import resolve_env_reference
+
     model = _env_text(kwargs.get("model"))
     if not model and args:
         model = _env_text(args[0])
-    if not model:
+    alias = _env_text(model_alias)
+    candidate_models = {item for item in (model, alias) if item}
+    if not candidate_models:
         return {}
 
-    api_key = _env_text(kwargs.get("api_key"))
-    api_base = _env_text(kwargs.get("api_base") or kwargs.get("base_url"))
+    api_key = _env_text(resolve_env_reference(kwargs.get("api_key")))
+    api_base, has_conflict = _resolve_canonical_screening_api_base(kwargs, model_info=model_info)
+    if has_conflict:
+        return {}
+
+    matched_headers: List[Dict[str, Any]] = []
+    matched_signatures: set[Tuple[Tuple[str, str], ...]] = set()
     for route in routes:
-        if model not in set(route.get("models") or []):
+        route_models = set(route.get("models") or [])
+        if not candidate_models.intersection(route_models):
             continue
         route_api_key = _env_text(route.get("api_key"))
-        if route_api_key and api_key and route_api_key != api_key:
+        if route_api_key != api_key:
             continue
-        route_api_base = _env_text(route.get("api_base"))
-        if route_api_base and api_base and route_api_base != api_base:
+        route_api_base = _normalize_screening_api_base(route.get("api_base"))
+        if route_api_base != api_base:
             continue
         headers = route.get("extra_headers")
-        return dict(headers) if isinstance(headers, dict) else {}
-    return {}
+        if isinstance(headers, dict) and headers:
+            deduped = _merge_screening_headers_case_insensitive(headers, {})
+            signature = tuple(sorted((str(k).strip().lower(), str(v)) for k, v in deduped.items()))
+            matched_signatures.add(signature)
+            matched_headers.append(deduped)
+        else:
+            # Record headerless siblings so a header-bearing route sharing
+            # (model, api_key, api_base) with a headerless deployment is treated
+            # as ambiguous and declines header injection.
+            matched_signatures.add(())
+            matched_headers.append({})
+
+    if len(matched_signatures) != 1:
+        # Decline ambiguous injection if multiple routes match with conflicting headers.
+        return {}
+    return matched_headers[0]
 
 
 def _resolve_dsa_llm_max_candidates(max_results: Optional[int]) -> int:
@@ -3175,7 +3358,11 @@ def _normalize_dsa_llm_channels(config: Config) -> List[Dict[str, Any]]:
         if not isinstance(raw, dict):
             continue
         name = _env_text(raw.get("name")) or f"channel{index + 1}"
-        api_keys = _dedupe_strings(raw.get("api_keys") if isinstance(raw.get("api_keys"), list) else [])
+        raw_api_keys = raw.get("api_keys") if isinstance(raw.get("api_keys"), list) else []
+        non_empty_api_keys = _dedupe_strings(raw_api_keys)
+        # Preserve the keyless local/Ollama channel sentinel ``api_keys=[""]``
+        # produced by Config so ranker does not substitute an outer API key.
+        api_keys = [""] if raw_api_keys and not non_empty_api_keys else non_empty_api_keys
         models = _dedupe_strings(raw.get("models") if isinstance(raw.get("models"), list) else [])
         channel = {
             "name": name,
@@ -3187,7 +3374,7 @@ def _normalize_dsa_llm_channels(config: Config) -> List[Dict[str, Any]]:
             "extra_headers": raw.get("extra_headers") if isinstance(raw.get("extra_headers"), dict) else {},
             "enabled": bool(raw.get("enabled", True)),
         }
-        if channel["enabled"] and (api_keys or models or channel["base_url"] or channel["extra_headers"]):
+        if channel["enabled"] and (non_empty_api_keys or models or channel["base_url"] or channel["extra_headers"]):
             channels.append(channel)
     return channels
 
@@ -3203,7 +3390,7 @@ def _channel_keys_for_provider(channels: List[Dict[str, Any]], providers: set[st
             if isinstance(model, str) and "/" in model
         }
         if protocol in providers or model_providers.intersection(providers):
-            keys.extend(channel.get("api_keys") or [])
+            keys.extend(key for key in (channel.get("api_keys") or []) if _env_text(key))
     return keys
 
 
@@ -3298,7 +3485,7 @@ def _normalize_dsa_daily_history(raw_df: Any) -> Any:
 
     import pandas as pd
 
-    df = pd.DataFrame(raw_df).copy()
+    df = raw_df.copy() if isinstance(raw_df, pd.DataFrame) else pd.DataFrame(raw_df)
     if df.empty:
         return df
 
@@ -3312,6 +3499,7 @@ def _normalize_dsa_daily_history(raw_df: Any) -> Any:
         "amount": ("amount", "成交额"),
     }
     normalized = pd.DataFrame(index=df.index)
+    normalized.attrs.update(df.attrs)
     for target, candidates in aliases.items():
         source_column = next((column for column in candidates if column in df.columns), None)
         if source_column is not None:
@@ -3396,6 +3584,9 @@ def _normalize_dsa_search_response(response: Any, *, max_results: int) -> Dict[s
                 "url": getattr(item, "url", ""),
                 "source": getattr(item, "source", ""),
                 "published_date": getattr(item, "published_date", None),
+                # Preserve upstream fetch time; normalization may read cached
+                # results and must not mark them as retrieved just now.
+                "retrieved_at": getattr(item, "retrieved_at", None),
             }
         )
     return _remove_non_finite_json_values(
@@ -3416,6 +3607,7 @@ def get_dsa_candidate_context(
     include_news: bool = False,
     include_fundamentals: bool = True,
     mode: str = "pre_rank_light",
+    candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     candidate = {"code": stock_code, "name": stock_name, "raw": {}}
     context = _build_dsa_candidate_context(
@@ -3425,10 +3617,16 @@ def get_dsa_candidate_context(
         include_fundamentals=include_fundamentals,
         profile=mode or "pre_rank_light",
     )
+    if candidate_context_cache is not None:
+        candidate_context_cache[_env_text(stock_code)] = {**context, "name": candidate.get("name") or stock_name}
     return context.get("dsa_context", {})
 
 
-def _enrich_candidates_with_dsa(candidates: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def _enrich_candidates_with_dsa(
+    candidates: List[Dict[str, Any]],
+    *,
+    candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     enriched_count = 0
     warnings: List[str] = []
     limit = min(len(candidates), DSA_ENRICHMENT_MAX_CANDIDATES)
@@ -3436,13 +3634,24 @@ def _enrich_candidates_with_dsa(candidates: List[Dict[str, Any]]) -> Tuple[List[
     for index, candidate in enumerate(candidates):
         if index >= limit:
             continue
+        cached = (candidate_context_cache or {}).get(_env_text(candidate.get("code")))
+        cached_context = cached.get("dsa_context") if isinstance(cached, dict) else None
+        reuse_current_run = (
+            isinstance(cached_context, dict)
+            and cached_context.get("news_included") is True
+            and cached_context.get("events_included") is True
+        )
+        if reuse_current_run:
+            candidate.update(cached)
         existing_context = candidate.get("dsa_context")
-        if (
+        has_recent_context = (
             isinstance(existing_context, dict)
             and existing_context.get("enriched")
             and _candidate_has_dsa_news(candidate)
-        ):
-            enriched_count += 1
+            and _has_recent_dsa_evidence(candidate.get("dsa_events") or _extract_dsa_events_from_context(existing_context))
+        )
+        if reuse_current_run or has_recent_context:
+            enriched_count += int(bool(existing_context.get("enriched")))
             existing_warnings = existing_context.get("warnings") or []
             if isinstance(existing_warnings, list):
                 warnings.extend(str(item) for item in existing_warnings if item)
@@ -3480,13 +3689,27 @@ def _enrich_candidates_with_dsa(candidates: List[Dict[str, Any]]) -> Tuple[List[
 
 
 def _candidate_has_dsa_news(candidate: Dict[str, Any]) -> bool:
-    news_items = candidate.get("dsa_news")
-    if isinstance(news_items, list) and any(isinstance(item, dict) for item in news_items):
-        return True
-    context = candidate.get("dsa_context")
-    if not isinstance(context, dict):
-        return False
-    return _news_has_results(context.get("news"))
+    return _has_recent_dsa_evidence(
+        candidate.get("dsa_news") or _extract_dsa_news_from_context(candidate.get("dsa_context"))
+    )
+
+
+def _has_recent_dsa_evidence(payload: Any) -> bool:
+    items = payload.get("results") if isinstance(payload, dict) else payload
+    return isinstance(items, list) and any(_is_usable_timing_evidence(item) for item in items)
+
+
+def _is_usable_timing_evidence(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and bool(str(item.get("source") or "").strip())
+        and bool(_timing_evidence_text(item))
+        and _is_recent_explanation_item(item)
+    )
+
+
+def _timing_evidence_text(item: Dict[str, Any]) -> str:
+    return str(item.get("title") or "").strip() or str(item.get("snippet") or "").strip()
 
 
 def _news_has_results(news: Any) -> bool:
@@ -3529,8 +3752,12 @@ def _build_dsa_candidate_context(
     )
     existing_news = existing_context.get("news") if isinstance(existing_context.get("news"), dict) else {}
     news: Dict[str, Any] = dict(existing_news) if existing_news else {"success": False, "results": []}
+    if candidate.get("dsa_news"):
+        news["results"] = candidate["dsa_news"]
     existing_events = existing_context.get("events") if isinstance(existing_context.get("events"), dict) else {}
     events: Dict[str, Any] = dict(existing_events) if existing_events else {"success": False, "results": []}
+    if candidate.get("dsa_events"):
+        events["results"] = candidate["dsa_events"]
     existing_warnings = existing_context.get("warnings") or []
     if isinstance(existing_warnings, list):
         warnings.extend(str(item) for item in existing_warnings if item)
@@ -3570,7 +3797,7 @@ def _build_dsa_candidate_context(
             fundamentals = {}
 
     if include_news:
-        if not _news_has_results(news):
+        if not _has_recent_dsa_evidence(news):
             try:
                 news = search_dsa_stock_news(code, _env_text(candidate.get("name")) or name or code, max_results=3)
                 if not news.get("success"):
@@ -3587,7 +3814,7 @@ def _build_dsa_candidate_context(
         }
 
     if include_events:
-        if not _news_has_results(events):
+        if not _has_recent_dsa_evidence(events):
             try:
                 events = search_dsa_stock_events(
                     code,
@@ -3673,7 +3900,13 @@ def _build_dsa_analysis_summary(
 
     coverage = fundamentals.get("coverage") if isinstance(fundamentals, dict) else {}
     if isinstance(coverage, dict) and coverage:
-        available_blocks = [key for key, value in coverage.items() if str(value).lower() in {"available", "partial"}]
+        from src.services.screening.dsa_provider import is_fundamental_block_covered
+
+        available_blocks = [
+            key
+            for key, value in coverage.items()
+            if is_fundamental_block_covered(fundamentals, str(key), value)
+        ]
         if available_blocks:
             parts.append(f"DSA基本面覆盖：{', '.join(available_blocks[:4])}")
 
@@ -3723,7 +3956,11 @@ def _ensure_supported_market(market: str) -> None:
         )
 
 
-def _normalize_candidates(raw: Any) -> List[Dict[str, Any]]:
+def _normalize_candidates(
+    raw: Any,
+    *,
+    factor_weights: Optional[Dict[str, float]] = None,
+) -> List[Dict[str, Any]]:
     data = _to_plain(raw)
     items = data
     if isinstance(data, dict):
@@ -3733,10 +3970,18 @@ def _normalize_candidates(raw: Any) -> List[Dict[str, Any]]:
                 break
     if not isinstance(items, list):
         return []
-    return [_normalize_candidate(item, index + 1) for index, item in enumerate(items)]
+    return [
+        _normalize_candidate(item, index + 1, factor_weights=factor_weights)
+        for index, item in enumerate(items)
+    ]
 
 
-def _normalize_candidate(raw: Any, rank: int) -> Dict[str, Any]:
+def _normalize_candidate(
+    raw: Any,
+    rank: int,
+    *,
+    factor_weights: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
     item = _remove_non_finite_json_values(_to_plain(raw))
     if not isinstance(item, dict):
         item = {"code": str(item)}
@@ -3749,13 +3994,28 @@ def _normalize_candidate(raw: Any, rank: int) -> Dict[str, Any]:
         or source.get("dsa_analysis_summary")
         or _extract_dsa_analysis_summary_from_context(dsa_context)
     )
-    return {
+    explicit_reason = (
+        item.get("reason")
+        or source.get("reason")
+        or item.get("ranking_reason")
+        or source.get("ranking_reason")
+        or item.get("summary")
+        or source.get("summary")
+    )
+    reason_origin = item if item.get("reason") else source
+    if reason_origin.get("reason") != explicit_reason:
+        reason_origin = {}
+    normalized = {
         "rank": item.get("rank") or source.get("rank") or rank,
         "code": item.get("code") or source.get("code") or item.get("symbol") or source.get("symbol") or item.get("stock_code") or source.get("stock_code") or "",
         "name": item.get("name") or source.get("name") or item.get("stock_name") or source.get("stock_name") or "",
         "score": _first_present(item, source, "score", "final_score"),
         "screen_score": _first_present(item, source, "screen_score"),
-        "reason": item.get("reason") or source.get("reason") or source.get("ranking_reason") or source.get("risk_summary") or item.get("summary") or _build_candidate_reason(source),
+        "reason": explicit_reason or "",
+        "reason_source": reason_origin.get("reason_source") or "",
+        "reason_quality": reason_origin.get("reason_quality") or "",
+        "ranking_reason": item.get("ranking_reason") or source.get("ranking_reason") or "",
+        "risk_summary": item.get("risk_summary") or source.get("risk_summary") or "",
         "risk_level": item.get("risk_level") or source.get("risk_level") or "",
         "risk_flags": item.get("risk_flags") or source.get("risk_flags") or [],
         "llm_score": _first_present(item, source, "llm_score"),
@@ -3778,10 +4038,363 @@ def _normalize_candidate(raw: Any, rank: int) -> Dict[str, Any]:
         "dsa_news": dsa_news,
         "dsa_events": dsa_events,
         "dsa_analysis_summary": dsa_analysis_summary,
+        "post_analysis_status": item.get("post_analysis_status") or source.get("post_analysis_status") or {},
         "post_analysis_summaries": item.get("post_analysis_summaries") or source.get("post_analysis_summaries") or {},
+        "post_analysis_score_deltas": item.get("post_analysis_score_deltas") or source.get("post_analysis_score_deltas") or {},
         "post_analysis_tags": item.get("post_analysis_tags") or source.get("post_analysis_tags") or [],
         "raw": source,
     }
+    if not explicit_reason:
+        # Provenance must use the same merged fields that the response exposes.
+        # In raw-wrapper payloads LLM inputs may live outside the raw snapshot.
+        reason, reason_source, reason_quality = _build_candidate_reason(
+            normalized,
+            factor_weights=factor_weights,
+        )
+        normalized.update(reason=reason, reason_source=reason_source, reason_quality=reason_quality)
+    return normalized
+
+
+def _strategy_factor_weights(
+    strategy_name: str,
+    *,
+    effective_weights: Any = None,
+) -> Dict[str, float]:
+    effective = _valid_positive_factor_weights(effective_weights)
+    if effective:
+        return effective
+    strategies = _to_plain(load_screening_strategies())
+    if not isinstance(strategies, list):
+        return {}
+    for strategy in strategies:
+        if not isinstance(strategy, dict):
+            continue
+        name = str(
+            strategy.get("id")
+            or strategy.get("strategy")
+            or strategy.get("strategy_id")
+            or strategy.get("name")
+            or ""
+        )
+        if name == strategy_name:
+            return _valid_positive_factor_weights(
+                strategy.get("factor_weights") or strategy.get("factorWeights")
+            )
+    return {}
+
+
+def _strategy_analysis_skills(
+    strategy_name: str,
+    *,
+    raw_data: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    from src.services.screening.normalize import normalize_analysis_skills
+
+    if isinstance(raw_data, dict):
+        for key in ("analysis_skills", "analysisSkills"):
+            if key in raw_data and isinstance(raw_data.get(key), list):
+                return normalize_analysis_skills(raw_data.get(key))
+
+    strategies = _to_plain(load_screening_strategies())
+    if not isinstance(strategies, list):
+        return []
+    for strategy in strategies:
+        if not isinstance(strategy, dict):
+            continue
+        name = str(
+            strategy.get("id")
+            or strategy.get("strategy")
+            or strategy.get("strategy_id")
+            or strategy.get("name")
+            or ""
+        )
+        if name == strategy_name:
+            return normalize_analysis_skills(
+                strategy.get("analysis_skills") or strategy.get("analysisSkills")
+            )
+    return []
+
+
+def _valid_positive_factor_weights(value: Any) -> Dict[str, float]:
+    return {factor: weight for factor, weight in _valid_nonnegative_factor_weights(value).items() if weight > 0}
+
+
+def _valid_nonnegative_factor_weights(value: Any) -> Dict[str, float]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(factor): float(weight)
+        for factor, weight in value.items()
+        if isinstance(weight, (int, float))
+        and math.isfinite(float(weight))
+        and float(weight) >= 0
+    }
+
+
+def _attach_candidate_explanations(
+    candidate: Dict[str, Any],
+    *,
+    factor_weights: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Attach deterministic, provenance-aware candidate explanations."""
+    normalized = dict(candidate)
+    why_selected: List[Dict[str, Any]] = []
+    why_now: List[Dict[str, Any]] = []
+
+    selection_identities: set[Tuple[str, str, str]] = set()
+
+    def add_selection(
+        code: str, text: str, source: str, quality: str, *, value: Optional[float] = None,
+    ) -> None:
+        text = text.strip()
+        identity = (text, source, quality)
+        if text and identity not in selection_identities:
+            why_selected.append(_explanation_item(code, text, source=source, quality=quality, value=value))
+            selection_identities.add(identity)
+
+    reason = str(candidate.get("reason") or "").strip()
+    ranking_reason = str(candidate.get("ranking_reason") or "").strip()
+    llm_thesis = str(candidate.get("llm_thesis") or "").strip()
+    summaries = candidate.get("post_analysis_summaries")
+    summary_texts = {
+        str(value or "").strip() for value in summaries.values()
+    } if isinstance(summaries, dict) else set()
+    if reason:
+        provenance_source = str(candidate.get("reason_source") or "").strip()
+        provenance_quality = str(candidate.get("reason_quality") or "").strip()
+        if provenance_source and provenance_quality:
+            add_selection("selection_reason", reason, provenance_source, provenance_quality)
+        elif reason in {ranking_reason, llm_thesis, str(candidate.get("risk_summary") or "").strip()}:
+            add_selection("selection_reason", reason, "llm", "inferred")
+        elif reason not in summary_texts:
+            add_selection("selection_reason", reason, "screening", "observed")
+        # A reason aliasing a post-summary has no independent local provenance;
+        # the analyzer entries below retain each actual source and its quality.
+
+    add_selection("ranking_reason", ranking_reason, "llm", "inferred")
+    add_selection("llm_thesis", llm_thesis, "llm", "inferred")
+
+    llm_score = candidate.get("llm_score")
+    if (
+        not ranking_reason and not llm_thesis
+        and isinstance(llm_score, (int, float)) and not isinstance(llm_score, bool)
+        and math.isfinite(float(llm_score))
+    ):
+        add_selection(
+            "llm_ranking", "模型已参与排序（未提供入选理由）", "llm", "inferred",
+        )
+
+    factors = candidate.get("factor_scores")
+    if isinstance(factors, dict):
+        top_factors = sorted(
+            (
+                (str(key), float(value), float((factor_weights or {}).get(str(key), 0)))
+                for key, value in factors.items()
+                if isinstance(value, (int, float)) and math.isfinite(float(value))
+                and isinstance((factor_weights or {}).get(str(key)), (int, float))
+                and math.isfinite(float((factor_weights or {}).get(str(key), 0)))
+                and float((factor_weights or {}).get(str(key), 0)) > 0
+            ),
+            key=lambda factor: factor[1] * factor[2],
+            reverse=True,
+        )[:3]
+        if top_factors:
+            text = "、".join(f"{key} {value:.1f}" for key, value, _weight in top_factors)
+            add_selection("top_factors", f"核心因子：{text}", "screening", "observed")
+
+    if isinstance(summaries, dict):
+        for analyzer, value in summaries.items():
+            summary = str(value or "").strip()
+            analyzer_name = str(analyzer).strip() or "unknown"
+            add_selection(
+                "post_analysis_summary",
+                summary,
+                f"post_analyzer:{analyzer_name}",
+                _post_analysis_summary_quality(candidate, analyzer_name),
+            )
+
+    statuses = candidate.get("post_analysis_status")
+    deltas = candidate.get("post_analysis_score_deltas")
+    if isinstance(statuses, dict) and isinstance(deltas, dict):
+        for analyzer, delta in deltas.items():
+            summary = str(summaries.get(analyzer) or "").strip() if isinstance(summaries, dict) else ""
+            if (
+                summary or statuses.get(analyzer) != "completed"
+                or isinstance(delta, bool) or not isinstance(delta, (int, float))
+                or not math.isfinite(float(delta)) or delta == 0
+            ):
+                continue
+            analyzer_name = str(analyzer).strip() or "unknown"
+            add_selection(
+                "post_analysis_score_delta",
+                f"{analyzer_name} 后分析已完成，评分调整 {delta:+g}（未提供摘要）",
+                f"post_analyzer:{analyzer_name}",
+                _post_analysis_summary_quality(candidate, analyzer_name),
+                value=float(delta),
+            )
+
+    if not any(item.get("quality") == "observed" for item in why_selected):
+        why_selected.append(
+            _explanation_item(
+                "selection_outcome",
+                "已进入当前选股候选结果",
+                source="screening",
+                quality="observed",
+            )
+        )
+
+    news_items = candidate.get("dsa_news")
+    if isinstance(news_items, list):
+        news = next(
+            (
+                item
+                for item in news_items
+                if _is_usable_timing_evidence(item)
+            ),
+            None,
+        )
+        if news:
+            why_now.append(
+                _explanation_item(
+                    "news",
+                    f"消息：{_timing_evidence_text(news)}",
+                    source=str(news.get("source")).strip(),
+                    quality="observed",
+                )
+            )
+
+    event_items = candidate.get("dsa_events")
+    if isinstance(event_items, list):
+        event = next(
+            (
+                item
+                for item in event_items
+                if _is_usable_timing_evidence(item)
+            ),
+            None,
+        )
+        if event:
+            why_now.append(
+                _explanation_item(
+                    "event",
+                    f"事件：{_timing_evidence_text(event)}",
+                    source=str(event.get("source")).strip(),
+                    quality="observed",
+                )
+            )
+
+    context = candidate.get("dsa_context")
+    quote = context.get("quote") if isinstance(context, dict) and isinstance(context.get("quote"), dict) else {}
+    quote_is_current = _quote_is_current_explanation_evidence(quote)
+    if quote_is_current and "change_pct" in quote and quote.get("change_pct") is not None:
+        change_pct = _safe_float(quote.get("change_pct"))
+        if change_pct is not None:
+            why_now.append(
+                _explanation_item(
+                    "quote_change_pct",
+                    f"涨跌幅：{change_pct:+.2f}%",
+                    source="realtime_quote",
+                    quality="observed",
+                    value=change_pct,
+                )
+            )
+    if quote_is_current and "amount" in quote and quote.get("amount") is not None:
+        amount = _safe_float(quote.get("amount"))
+        if amount is not None:
+            why_now.append(
+                _explanation_item(
+                    "quote_amount",
+                    f"成交额：{amount:.2f}",
+                    source="realtime_quote",
+                    quality="observed",
+                    value=amount,
+                )
+            )
+
+    catalysts = candidate.get("llm_catalysts")
+    if isinstance(catalysts, list):
+        catalyst_text = [str(value).strip() for value in catalysts[:2] if str(value).strip()]
+        if catalyst_text:
+            why_now.append(
+                _explanation_item(
+                    "llm_catalyst",
+                    f"模型催化判断：{'、'.join(catalyst_text)}",
+                    source="llm",
+                    quality="inferred",
+                )
+            )
+
+    if not why_now:
+        why_now.append(
+            _explanation_item(
+                "awaiting_evidence",
+                "暂无带来源的价格、消息或事件证据",
+                source="screening",
+                quality="unknown",
+            )
+        )
+
+    normalized["why_selected"] = why_selected
+    normalized["why_now"] = why_now
+    normalized["explanation_quality"] = {
+        "why_selected": _explanation_quality(why_selected),
+        "why_now": _explanation_quality(why_now),
+    }
+    return normalized
+
+
+def _is_recent_explanation_item(item: Dict[str, Any]) -> bool:
+    from src.search_service import SearchService
+
+    published = SearchService._normalize_news_publish_date(item.get("published_date"))
+    if published is None:
+        return False
+    age_days = (datetime.now().astimezone().date() - published).days
+    return -1 <= age_days <= DSA_SCREENING_WHY_NOW_MAX_AGE_DAYS
+
+
+def _quote_is_current_explanation_evidence(quote: Dict[str, Any]) -> bool:
+    if not quote:
+        return False
+    if any(quote.get(key) is True for key in ("is_stale", "price_stale", "quote_stale")):
+        return False
+    if quote.get("available") is False:
+        return False
+    quality = str(
+        quote.get("data_quality")
+        or quote.get("quality_status")
+        or quote.get("quality")
+        or ""
+    ).strip().lower()
+    return quality not in {"unavailable", "partial", "stale", "missing", "fetch_failed"}
+
+
+def _explanation_item(
+    code: str,
+    text: str,
+    *,
+    source: str,
+    quality: str,
+    value: Optional[float] = None,
+) -> Dict[str, Any]:
+    item: Dict[str, Any] = {
+        "code": code,
+        "text": text,
+        "source": source,
+        "quality": quality,
+    }
+    if value is not None:
+        item["value"] = value
+    return item
+
+
+def _explanation_quality(items: List[Dict[str, Any]]) -> str:
+    qualities = {str(item.get("quality") or "unknown") for item in items}
+    if qualities == {"observed"}:
+        return "ok"
+    if "observed" in qualities or "inferred" in qualities:
+        return "partial"
+    return "unknown"
 
 
 def _extract_dsa_news_from_context(context: Any) -> List[Dict[str, Any]]:
@@ -3844,29 +4457,57 @@ def _first_present(primary: Dict[str, Any], source: Dict[str, Any], *keys: str) 
     return None
 
 
-def _build_candidate_reason(item: Dict[str, Any]) -> str:
+def _build_candidate_reason(
+    item: Dict[str, Any],
+    *,
+    factor_weights: Optional[Dict[str, float]] = None,
+) -> Tuple[str, str, str]:
     summaries = item.get("post_analysis_summaries")
     if isinstance(summaries, dict):
-        summary = next((str(value) for value in summaries.values() if value), "")
-        if summary:
-            return summary
+        for analyzer, value in summaries.items():
+            if value:
+                analyzer_name = str(analyzer).strip() or "unknown"
+                return (
+                    str(value),
+                    f"post_analyzer:{analyzer_name}",
+                    _post_analysis_summary_quality(item, analyzer_name),
+                )
 
     factors = item.get("factor_scores")
     parts: List[str] = []
-    if isinstance(factors, dict) and factors:
+    if isinstance(factors, dict) and factors and factor_weights:
         top_factors = sorted(
-            ((key, value) for key, value in factors.items() if isinstance(value, (int, float))),
-            key=lambda pair: pair[1],
+            (
+                (str(key), float(value), float(factor_weights.get(str(key), 0)))
+                for key, value in factors.items()
+                if isinstance(value, (int, float))
+                and math.isfinite(float(value))
+                and isinstance(factor_weights.get(str(key)), (int, float))
+                and math.isfinite(float(factor_weights.get(str(key), 0)))
+                and float(factor_weights.get(str(key), 0)) > 0
+            ),
+            key=lambda factor: factor[1] * factor[2],
             reverse=True,
         )[:3]
         if top_factors:
-            factor_text = "、".join(f"{key} {value:.1f}" for key, value in top_factors)
+            factor_text = "、".join(
+                f"{key} {value:.1f}" for key, value, _weight in top_factors
+            )
             parts.append(f"主要因子：{factor_text}")
-    if item.get("industry"):
-        parts.append(f"行业：{item['industry']}")
-    if item.get("risk_level"):
-        parts.append(f"风险等级：{item['risk_level']}")
-    return "；".join(parts)
+    reason = "；".join(parts)
+    return (reason, "screening", "observed") if reason else ("", "", "")
+
+
+def _post_analysis_summary_quality(item: Dict[str, Any], analyzer: str) -> str:
+    analyzer_name = analyzer.strip().lower()
+    scorecard_uses_llm = analyzer_name == "scorecard" and (
+        item.get("llm_confidence") is not None
+        or bool(item.get("llm_catalysts"))
+        or bool(item.get("llm_risks"))
+    )
+    if analyzer_name == "scorecard" and not scorecard_uses_llm:
+        return "observed"
+    return "inferred"
 
 
 def _to_plain(value: Any) -> Any:
@@ -3878,16 +4519,4 @@ def _to_plain(value: Any) -> Any:
         return value.dict()
     if isinstance(value, list):
         return [_to_plain(item) for item in value]
-    return value
-
-
-def _remove_non_finite_json_values(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_remove_non_finite_json_values(item) for item in value]
-    if isinstance(value, tuple):
-        return [_remove_non_finite_json_values(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _remove_non_finite_json_values(item) for key, item in value.items()}
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
     return value

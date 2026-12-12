@@ -7,8 +7,8 @@ description: 60日阶段下跌、RSI超卖且风险仍受控的修复观察候�
 version: "1.2"
 category: reversal
 tags: [reversal, oversold, repair]
-analysis_skills: [bottom_volume]
 evaluation_profile: {cohort: preopen_previous_close, risk_tier: medium, max_position_pct: 0.10}
+analysis_skills: [bottom_volume, rsi_mean_reversion]
 style:
   risk_profile: balanced
   holding_period: short_term

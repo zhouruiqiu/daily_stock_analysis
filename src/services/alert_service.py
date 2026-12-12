@@ -14,8 +14,10 @@ from src.agent.events import (
     EventMonitor,
     PriceAlert,
     PriceChangeAlert,
+    VOLUME_SPIKE_LOOKBACK_SESSIONS,
     VolumeAlert,
     _read_quote_float,
+    measure_volume_spike,
     validate_event_alert_rule,
 )
 from src.repositories.alert_repo import AlertRepository
@@ -32,6 +34,7 @@ from src.services.portfolio_alerts import (
     DRY_RUN_TOTAL_TIMEOUT_SECONDS,
     PORTFOLIO_ALERT_TYPES,
     SYMBOL_BATCH_TARGET_SCOPES,
+    ExpandedSymbolTarget,
     PortfolioRiskAlert,
     RuntimeAlertPayload,
     StaticAlertEvaluation,
@@ -200,6 +203,7 @@ class AlertService:
                 "triggered_count": 0,
                 "degraded_count": 0,
                 "skipped_count": 0,
+                "failed_count": 0,
                 "target_results": [],
             }
 
@@ -293,17 +297,21 @@ class AlertService:
     @staticmethod
     def _dry_run_response_for_single(payload: RuntimeAlertPayload, result: Dict[str, Any], *, target_scope: str) -> Dict[str, Any]:
         target_result = result_to_target_result(payload, result)
+        status = result.get("status") or "evaluation_error"
+        record_status = result.get("record_status")
+        is_failed = record_status == "failed" or status == "evaluation_error"
         response = {
             "rule_id": result.get("rule_id") or 0,
             "target_scope": target_scope,
-            "status": result.get("status") or "evaluation_error",
+            "status": status,
             "triggered": bool(result.get("triggered")),
             "observed_value": result.get("observed_value"),
             "message": result.get("message") or result.get("reason") or "",
             "evaluated_count": 1,
             "triggered_count": 1 if result.get("triggered") else 0,
-            "degraded_count": 1 if result.get("record_status") == "degraded" else 0,
-            "skipped_count": 1 if result.get("record_status") == "skipped" else 0,
+            "degraded_count": 1 if record_status == "degraded" else 0,
+            "skipped_count": 1 if record_status == "skipped" else 0,
+            "failed_count": 1 if is_failed else 0,
             "target_results": [target_result],
         }
         return response
@@ -438,7 +446,7 @@ class AlertService:
         def _fetch_daily_data():
             from data_provider import DataFetcherManager
 
-            return DataFetcherManager().get_daily_data(rule.stock_code, days=20)
+            return DataFetcherManager().get_daily_data(rule.stock_code, days=VOLUME_SPIKE_LOOKBACK_SESSIONS)
 
         try:
             result = await asyncio.to_thread(_fetch_daily_data)
@@ -481,8 +489,9 @@ class AlertService:
             )
 
         try:
-            avg_vol = float(df["volume"].mean())
-            latest_vol = float(df["volume"].iloc[-1])
+            # ``days=20`` asks for ~40 calendar days (~28 sessions); the shared
+            # helper keeps the prior 20 sessions as the baseline, like EventMonitor.
+            latest_vol, avg_vol = measure_volume_spike(df["volume"])
         except (TypeError, ValueError, IndexError) as exc:
             return self._evaluation_error(
                 rule,
@@ -1007,6 +1016,10 @@ class AlertService:
         *,
         config: Optional[Any] = None,
         include_overflow_payload: bool = True,
+        read_only: bool = False,
+        target_expansion_cache: Optional[
+            Dict[tuple[str, str], tuple[List[ExpandedSymbolTarget], int] | Exception]
+        ] = None,
     ) -> List[RuntimeAlertPayload]:
         data = self._serialize_rule_base(row)
         parent_key = self._semantic_key(
@@ -1027,13 +1040,27 @@ class AlertService:
                 from src.config import get_config
 
                 config = get_config()
+            cache_key = (data["target_scope"], data["target"])
             try:
-                targets, overflow_count = expand_symbol_targets(
-                    target_scope=data["target_scope"],
-                    target=data["target"],
-                    config=config,
-                )
+                if target_expansion_cache is not None and cache_key in target_expansion_cache:
+                    cached_expansion = target_expansion_cache[cache_key]
+                    if isinstance(cached_expansion, Exception):
+                        raise cached_expansion
+                    targets, overflow_count = cached_expansion
+                else:
+                    targets, overflow_count = expand_symbol_targets(
+                        target_scope=data["target_scope"],
+                        target=data["target"],
+                        config=config,
+                        read_only=read_only,
+                    )
+                    if target_expansion_cache is not None:
+                        target_expansion_cache[cache_key] = (targets, overflow_count)
             except Exception as exc:
+                # Failed expansions can also replay large ledgers. Share the
+                # failure for this request, but create each rule's own payload.
+                if target_expansion_cache is not None:
+                    target_expansion_cache[cache_key] = exc
                 return [
                     make_static_payload(
                         parent_key=parent_key,

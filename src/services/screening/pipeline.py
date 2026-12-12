@@ -5,6 +5,7 @@
 
 import copy
 import logging
+import math
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Callable
 
 import pandas as pd
 
-from src.services.screening.config import Config
+from src.services.screening.config import Config, screening_runtime_env
 from src.services.screening.candidate_context import collect_candidate_context
 from src.services.screening.context import build_llm_context
 from src.services.screening.daily import enrich_daily_features
@@ -27,6 +28,7 @@ from src.services.screening.filter import (
 from src.services.screening.industry import enrich_industry_concepts
 from src.services.screening.models import Pick, ScreenResult
 from src.services.screening.normalize import (
+    normalize_analysis_skills,
     normalize_code,
     safe_bool as _safe_bool,
     safe_float as _safe_float,
@@ -36,7 +38,11 @@ from src.services.screening.normalize import (
 from src.services.screening.post_analysis import normalize_post_analyzers, run_post_analyzers
 from src.services.screening.ranker import rank_candidates_with_metadata
 from src.services.screening.risk import apply_portfolio_overlay, apply_risk_overlay
-from src.services.screening.scorer import compute_screen_scores, factor_score_columns
+from src.services.screening.scorer import (
+    compute_screen_scores,
+    factor_score_columns,
+    normalized_factor_weights,
+)
 from src.services.screening.selection_variant import apply_seeded_selection_variant
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
 from src.services.screening.strategy import load_all_strategies
@@ -127,6 +133,66 @@ def screen(
     if config is None:
         config = Config.from_env()
 
+    with screening_runtime_env(config.runtime_env):
+        return _screen_with_config(
+            strategy,
+            market=market,
+            max_output=max_output,
+            use_llm=use_llm,
+            llm_context=llm_context,
+            llm_context_files=llm_context_files,
+            candidate_context_files=candidate_context_files,
+            collect_llm_candidate_context=collect_llm_candidate_context,
+            candidate_context_max_candidates=candidate_context_max_candidates,
+            candidate_context_providers=candidate_context_providers,
+            industry_map_files=industry_map_files,
+            industry_provider=industry_provider,
+            post_analyzers=post_analyzers,
+            post_analysis_max_picks=post_analysis_max_picks,
+            daily_enrich=daily_enrich,
+            daily_enrich_max_candidates=daily_enrich_max_candidates,
+            explain_filters=explain_filters,
+            deep_analysis=deep_analysis,
+            deep_analysis_max_picks=deep_analysis_max_picks,
+            selection_seed=selection_seed,
+            context=context,
+            config=config,
+            progress_callback=progress_callback,
+            daily_history_fetcher=daily_history_fetcher,
+            snapshot_df=snapshot_df,
+            allow_snapshot_mode_override=allow_snapshot_mode_override,
+        )
+
+
+def _screen_with_config(
+    strategy: str,
+    *,
+    market: str = "cn",
+    max_output: int | None = None,
+    use_llm: bool = True,
+    llm_context: str | None = None,
+    llm_context_files: list[str | Path] | None = None,
+    candidate_context_files: list[str | Path] | None = None,
+    collect_llm_candidate_context: bool | None = None,
+    candidate_context_max_candidates: int | None = None,
+    candidate_context_providers: list[str] | None = None,
+    industry_map_files: list[str | Path] | None = None,
+    industry_provider: str | None = None,
+    post_analyzers: list[str] | None = None,
+    post_analysis_max_picks: int | None = None,
+    daily_enrich: bool | None = None,
+    daily_enrich_max_candidates: int | None = None,
+    explain_filters: bool = False,
+    deep_analysis: bool = False,
+    deep_analysis_max_picks: int | None = None,
+    selection_seed: str = "",
+    context: dict[str, object] | None = None,
+    config: Config,
+    progress_callback: Callable[[int, str], None] | None = None,
+    daily_history_fetcher: Callable[..., pd.DataFrame] | None = None,
+    snapshot_df: pd.DataFrame | None = None,
+    allow_snapshot_mode_override: bool = False,
+) -> ScreenResult:
     if market not in ("cn", "us"):
         raise ValueError(f"Unsupported market: {market!r} (supported: cn, us)")
 
@@ -140,6 +206,7 @@ def screen(
         raise ValueError(f"Strategy '{strategy}' not found. Available: {available}")
 
     strat = strategies[strategy]
+    effective_analysis_skills = normalize_analysis_skills(strat.analysis_skills)
     screening = strat.screening
     if market not in screening.market_scope:
         raise ValueError(
@@ -240,6 +307,8 @@ def screen(
             source_errors=source_errors,
             strategy_version=strat.version,
             strategy_category=strat.category,
+            analysis_skills=list(effective_analysis_skills),
+            effective_factor_weights=normalized_factor_weights(screening),
             post_analyzers=analyzer_names,
             daily_enriched=False,
             risk_enabled=config.risk_enabled,
@@ -331,6 +400,8 @@ def screen(
             market=market,
             strategy_version=strat.version,
             strategy_category=strat.category,
+            analysis_skills=list(effective_analysis_skills),
+            effective_factor_weights=normalized_factor_weights(screening),
             snapshot_count=snapshot_count,
             after_filter_count=0,
             run_id=run_id,
@@ -530,6 +601,7 @@ def screen(
             config=config,
             max_picks=post_max_picks,
             scorecard_profile=screening.scorecard_profile,
+            analysis_skills=list(effective_analysis_skills),
         )
         degradation.extend(post_degradation)
 
@@ -553,6 +625,8 @@ def screen(
         market=market,
         strategy_version=strat.version,
         strategy_category=strat.category,
+        analysis_skills=list(effective_analysis_skills),
+        effective_factor_weights=normalized_factor_weights(screening),
         snapshot_count=snapshot_count,
         after_filter_count=after_filter_count,
         picks=picks,
@@ -680,12 +754,23 @@ def _df_to_picks(df: pd.DataFrame) -> list[Pick]:
 def _sort_screened_candidates(df: pd.DataFrame, screening=None) -> pd.DataFrame:
     """Sort scored candidates deterministically with factor-aware tie breakers."""
     factor_order = ["stability", "activity", "momentum", "value"]
+    recognized = factor_score_columns()
     if screening is not None and screening.factor_weights:
+        weighted_factors: list[tuple[str, float]] = []
+        for factor, weight in screening.factor_weights.items():
+            if not isinstance(factor, str) or factor not in recognized:
+                continue
+            try:
+                numeric_weight = float(weight)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(numeric_weight) and numeric_weight > 0:
+                weighted_factors.append((factor, numeric_weight))
         factor_order = [
             factor
             for factor, _weight in sorted(
-                screening.factor_weights.items(),
-                key=lambda item: (-float(item[1]), item[0]),
+                weighted_factors,
+                key=lambda item: (-item[1], item[0]),
             )
         ]
     sort_columns = [
