@@ -86,6 +86,8 @@ def test_leaderboard_surfaces_selected_strategy_while_outcomes_are_pending():
     assert board["items"] == [{
         "strategy": "alpha",
         "complete_days": 0,
+        "unavailable_days": 0,
+        "failed_days": 0,
         "evaluated_count": 0,
         "avg_return_pct": None,
         "avg_excess_return_pct": None,
@@ -129,7 +131,7 @@ def test_intraday_cohort_uses_recorded_selection_price_as_entry():
         "run_id": "r1",
         "selection_date": days[0],
         "benchmark_code": "000300",
-        "summary": {"cohort": "intraday_1000"},
+        "summary": {"cohort": "intraday_1000", "benchmark_entry": 102.0},
     }]
     db.list_strategy_evaluation_picks = lambda run_id=None, strategy=None: [{
         "id": 1,
@@ -154,7 +156,19 @@ def test_intraday_cohort_uses_recorded_selection_price_as_entry():
     service.run_due(days[1], horizons=[1])
 
     assert db.outcomes[(1, "1d")]["entry_open"] == 12.0
-    assert db.outcomes[(1, "1d")]["stock_return_pct"] == 0.0
+    result = db.outcomes[(1, "1d")]
+    assert result["stock_return_pct"] == result["benchmark_return_pct"] == 0.0
+    assert result["min_low"] == 10.0
+    assert result["max_adverse_excursion_pct"] == 16.6667
+    assert service.run_due(days[1], horizons=[1])["evaluated"] == 0
+
+    db.outcomes.clear()
+    db.list_strategy_evaluation_runs = lambda limit: [
+        {"run_id": "r1", "selection_date": days[0], "summary": {"cohort": "intraday_1000"}}
+    ]
+    assert service.run_due(days[1], horizons=[1])["unable"] == 1
+    assert db.outcomes[(1, "1d")]["reason_code"] == "missing_signal_price"
+    assert service.get_leaderboard("1d", cohort="intraday_1000")["items"][0]["unavailable_days"] == 1
 
 
 def test_leaderboard_filters_strategies_by_cohort():
@@ -181,3 +195,61 @@ def test_leaderboard_filters_strategies_by_cohort():
 
     assert board["cohort"] == "opening_0945"
     assert [item["strategy"] for item in board["items"]] == ["dragon_board"]
+
+
+def test_daily_net_ranking_excludes_partial_batches_and_penalizes_volatility():
+    db = _Db()
+    runs = [{"run_id": str(i), "selection_date": date(2026, 8, i)} for i in range(6, 0, -1)]
+    db.list_strategy_evaluation_runs = lambda limit: runs
+    picks = []
+    db.list_strategy_evaluation_picks = lambda: picks
+    for strategy, returns in [("steady", [0.1] * 5), ("variable", [-6, 7, -6, 7, 0])]:
+        for i, value in enumerate(returns, start=1):
+            pick = {"id": len(picks), "strategy": strategy, "run_id": str(i)}
+            picks.append(pick)
+            db.outcomes[pick["id"]] = {
+                "pick_id": pick["id"], "horizon": "5d", "status": "evaluated",
+                "stock_return_pct": value, "excess_return_pct": value,
+            }
+    picks.append({"id": 42, "strategy": "steady", "run_id": "6"})
+    picks.append({"id": 43, "strategy": "steady", "run_id": "6"})
+    db.outcomes[42] = dict(db.outcomes[0], pick_id=42, excess_return_pct=80)
+    steady, variable = StrategyOutcomeService(db_manager=db, cost_bps=15).get_leaderboard()["items"]
+    assert steady["strategy"] == "steady" and steady["rank"] == 1
+    assert steady["complete_days"] == 5 and steady["net_excess_pct"] == -0.05
+    assert steady["underperforming"] and variable["net_excess_pct"] > steady["net_excess_pct"]
+
+
+def test_factor_comparison_uses_only_matured_observations_and_same_version():
+    from datetime import timedelta
+
+    db = _Db()
+    runs, picks = [], []
+    db.list_strategy_evaluation_runs = lambda limit: runs[::-1]
+    db.list_strategy_evaluation_picks = lambda: picks
+    for i in range(13):
+        day = date(2026, 8, i + 1)
+        runs.append({"run_id": str(i), "selection_date": day})
+        for rank, value in enumerate([0, 1, 2], start=1):
+            pick_id = len(picks)
+            picks.append({
+                "id": pick_id, "strategy": "s", "strategy_version": "1",
+                "run_id": str(i), "rank": rank, "final_score": 81 - rank,
+                "selection_snapshot": {
+                    "factor_weights": {"value": 0.5, "momentum": 0.5},
+                    "factor_scores": {"value": 100 - value * 50, "momentum": value * 50},
+                },
+            })
+            db.outcomes[pick_id] = {
+                "status": "evaluated", "horizon": "1d", "pick_id": pick_id,
+                "stock_return_pct": value, "excess_return_pct": -value if i == 5 else value,
+                "target_trade_date": day + timedelta(days=1),
+            }
+    service = StrategyOutcomeService(db_manager=db)
+    comparison = service.get_leaderboard("1d")["items"][0]["factor_comparison"]
+    assert comparison["comparison_days"] == 2
+    assert comparison["top_pick_delta_pct"] == 2
+    assert comparison["factors"][0]["days"] == 11
+    for pick in picks[-6:]:
+        pick["strategy_version"] = "2"
+    assert service.get_leaderboard("1d")["items"][0]["factor_comparison"]["comparison_days"] == 0

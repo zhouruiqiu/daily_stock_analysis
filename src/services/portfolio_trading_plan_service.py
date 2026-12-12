@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import defaultdict
 from datetime import datetime
+from itertools import combinations
 from typing import Any, Dict, List, Optional, Tuple
+
+import pandas as pd
 
 from src.schemas.trading_plan import (
     DrawdownRiskState,
@@ -158,13 +162,41 @@ class PortfolioTradingPlanService:
             blocking.append("禁止亏损补仓（红线规则）")
 
         positions = list(account.get("positions") or [])
-        items = [self._build_item(position, equity, risk_state, new_positions_allowed)
-                 for position in positions]
-        items.sort(key=lambda item: -item.current_weight_pct)
+        industries = self._industries(positions) if positions and profile.industry_cap else {}
+        industry_room = defaultdict(lambda: equity * profile.industry_cap)
+        for position in positions:
+            industry = industries.get(position["symbol"])
+            if industry:
+                industry_room[industry] -= float(position.get("market_value_base") or 0)
+        if profile.industry_cap and len(industries) < len(positions):
+            limitations.append("部分持仓缺少行业分类，行业上限只覆盖已识别持仓。")
+        for industry, room in industry_room.items():
+            if room <= 0:
+                limitations.append(f"{industry}已达到行业仓位上限 {profile.industry_cap:.0%}，暂停该行业加仓。")
 
-        if not profile.industry_cap:
-            pass  # pragma: no cover
-        limitations.append("行业集中度上限依赖行业映射，v1 暂不自动判定")
+        # Allocate shared capacity deterministically, without spending it once per stock.
+        available = max(0, min(cash - equity * profile.min_cash_pct, equity * target_exposure - invested))
+        if available <= 0 and new_positions_allowed:
+            new_positions_allowed = False
+            blocking.append("目标仓位或最低现金约束下已无新增额度")
+        history = {}
+        items = []
+        for position in sorted(positions, key=lambda p: -float(p.get("market_value_base") or 0)):
+            code = position["symbol"]
+            industry = industries.get(code)
+            room = industry_room[industry] if industry else None
+            trend, quote, quality, history[code] = self._load_market_context(code)
+            item = self._build_item(
+                position, equity, risk_state, new_positions_allowed,
+                trend=trend, quote=quote, quality=quality, daily=history[code],
+                available=available, industry_room=room,
+            )
+            reserved = item.current_price * item.max_additional_quantity
+            available -= reserved
+            if industry:
+                industry_room[industry] -= reserved
+            items.append(item)
+        limitations.extend(self._correlation_notes(history))
 
         return PortfolioTradingPlan(
             generated_at=generated_at,
@@ -192,6 +224,13 @@ class PortfolioTradingPlanService:
         equity: float,
         risk_state: str,
         new_positions_allowed: bool,
+        *,
+        trend: Any,
+        quote: Any,
+        quality: str,
+        daily: Optional[pd.DataFrame],
+        available: float,
+        industry_room: Optional[float],
     ) -> TradingPlanItem:
         profile = self.risk_profile
         code = str(position.get("symbol") or "")
@@ -201,7 +240,6 @@ class PortfolioTradingPlanService:
         market_value = float(position.get("market_value_base") or 0)
         pnl_pct = position.get("unrealized_pnl_pct")
 
-        trend, quote, quality = self._load_market_context(code)
         price = self._float(getattr(quote, "price", None)) or snapshot_price
         if price <= 0:
             price = snapshot_price
@@ -230,7 +268,7 @@ class PortfolioTradingPlanService:
             else None
         )
         stop_price = nearest_support
-        trailing_stop = self._trailing_stop(code, price)
+        trailing_stop = self._trailing_stop(daily)
 
         cap_amount = equity * self._position_cap(tier)
         excess_amount = market_value - cap_amount
@@ -258,18 +296,33 @@ class PortfolioTradingPlanService:
         )
 
         item_block: List[str] = []
-        if not new_positions_allowed and max_additional > 0:
-            max_additional = 0
+        if not new_positions_allowed:
             item_block.append("组合层面禁止新增仓位（现金/回撤约束）")
         if pnl_pct is not None and pnl_pct < 0:
             item_block.append("浮亏状态禁止补仓摊薄（红线规则）")
+        if (
+            quality != "ok" or support_breached or action in ("reduce", "exit", "observe")
+            or not nearest_support or (self._float(getattr(quote, "price", None)) or 0) <= 0
+        ):
+            item_block.append("行情不完整或未满足加仓条件")
+        if item_block:
+            max_additional = 0
+        if price > 0:
+            if industry_room is not None and (industry_room <= 0 or max_additional * price > industry_room):
+                max_additional = min(max_additional, floor_to_lot(industry_room / price, profile.lot_size))
+                item_block.append("受行业剩余仓位限制")
+            if max_additional * price > available:
+                max_additional = floor_to_lot(available / price, profile.lot_size)
+                item_block.append("受目标仓位和现金下限限制")
+        if not max_additional:
+            entry_condition = None
 
         reduce_condition = None
         exit_condition = None
         if nearest_support:
             reduce_condition = f"收盘价跌破 {nearest_support} 或仓位超过 {cap_pct:.0f}% 上限"
             exit_condition = f"有效跌破 {nearest_support} 超过 3% 且次日无法收回"
-        if action == TradingAction.ADD_IF_CONFIRMED.value and not entry_condition:
+        if max_additional and action == TradingAction.ADD_IF_CONFIRMED.value and not entry_condition:
             entry_condition = "站稳最近支撑且大盘状态改善后分批"
 
         return TradingPlanItem(
@@ -446,7 +499,66 @@ class PortfolioTradingPlanService:
 
     # ---- 数据上下文 ----
 
-    def _load_market_context(self, code: str) -> Tuple[Optional[Any], Optional[Any], str]:
+    def _industries(self, positions: list) -> dict[str, str]:
+        from src.services.portfolio_risk_service import PortfolioRiskService
+        from src.services.screening.config import Config
+        from src.services.screening.industry import load_industry_map
+        from src.services.screening.normalize import normalize_code
+        from src.services.screening.source_guard import call_with_timeout
+
+        mapping = {}
+        for path in Config.from_env().industry_map_files:
+            try:
+                mapping.update(load_industry_map(path))
+            except (OSError, ValueError) as exc:
+                logger.warning("Industry mapping unavailable: %s", type(exc).__name__)
+        industries = {}
+        for position in positions:
+            code = position["symbol"]
+            name = position.get("industry")
+            if not name and position.get("market", "cn") == "cn":
+                name = mapping.get(normalize_code(code), {}).get("industry")
+                if not name:
+                    try:
+                        boards = call_with_timeout(
+                            PortfolioRiskService.cached_belong_boards, code, self._get_data_fetcher,
+                            timeout_sec=5, label="portfolio industry",
+                        )
+                        name = PortfolioRiskService._pick_primary_board_name(boards, industry_only=True)
+                    except Exception as exc:
+                        logger.warning("Industry unavailable for %s: %s", code, type(exc).__name__)
+            if name and str(name).strip():
+                industries[code] = str(name).strip()
+        return industries
+
+    @staticmethod
+    def _correlation_notes(history: dict) -> list[str]:
+        if len(history) < 2:
+            return []
+        closes = {}
+        for code, frame in history.items():
+            if frame is None or not {"date", "close"}.issubset(frame.columns):
+                continue
+            series = pd.to_numeric(frame["close"], errors="coerce").copy()
+            series.index = pd.to_datetime(frame["date"], errors="coerce").dt.normalize()
+            closes[code] = series[series.index.notna() & ~series.index.duplicated(keep="last")].sort_index()
+        prices = pd.DataFrame(closes).sort_index().tail(61)
+        returns = prices.where(prices > 0).pct_change(fill_method=None)
+        correlations = returns.corr(min_periods=20)
+        notes = []
+        incomplete = len(closes) < len(history)
+        for left, right in combinations(closes, 2):
+            value = correlations.loc[left, right]
+            if pd.isna(value):
+                incomplete = True
+            elif value >= 0.8:
+                notes.append(f"{left} 与 {right} 日收益相关性较高（{value:.2f}），注意风险集中。")
+        if incomplete:
+            notes.append("部分持仓缺少至少 20 组有效日收益或波动不足，无法判断相关性。")
+        return notes
+
+    def _load_market_context(self, code: str) -> Tuple[Optional[Any], Optional[Any], str, Optional[pd.DataFrame]]:
+        df = None
         trend = None
         quote = None
         quality = "ok"
@@ -465,12 +577,10 @@ class PortfolioTradingPlanService:
             quality = "missing" if quote is None else "partial"
         elif quote is None:
             quality = "partial"
-        return trend, quote, quality
+        return trend, quote, quality, df
 
-    def _trailing_stop(self, code: str, fallback_price: float) -> Optional[float]:
+    def _trailing_stop(self, df: Optional[pd.DataFrame]) -> Optional[float]:
         try:
-            fetcher = self._get_data_fetcher()
-            df, _source = fetcher.get_daily_data(code, days=_TRAILING_STOP_WINDOW + 5)
             if df is None or getattr(df, "empty", True):
                 return None
             lows = [self._float(value) for value in df.get("low", [])]

@@ -119,7 +119,9 @@ class DesktopBackendPackagingAssetsTestCase(unittest.TestCase):
         strategies_dir = self.repo_root / "strategies"
         strategy_names = sorted(path.stem for path in strategies_dir.glob("*.yaml"))
 
-        self.assertEqual(len(strategy_names), 20)
+        self.assertEqual(len(strategy_names), 22)
+        self.assertIn("market_timing", strategy_names)
+        self.assertIn("risk_audit", strategy_names)
         self.assertIn("bottom_volume", strategy_names)
         self.assertIn("chan_theory", strategy_names)
         self.assertIn("ma_golden_cross", strategy_names)

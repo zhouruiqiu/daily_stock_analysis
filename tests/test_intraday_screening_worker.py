@@ -96,7 +96,7 @@ def test_zero_candidates_still_notifies_completed_run() -> None:
             "candidate_count": 0,
             "snapshot_source": "sina",
             "llm_ranked": True,
-            "degradation": [],
+            "degradation": ["Snapshot source fallback: sina: 502 https://example.invalid/feed"],
         }),
         notifier=notifier,
     )
@@ -109,6 +109,7 @@ def test_zero_candidates_still_notifies_completed_run() -> None:
     assert stats["selected"] == 0
     assert stats["notified"] == 1
     assert "本次没有符合条件的股票" in notifier.messages[0][0]
+    assert "备用源" in notifier.messages[0][0] and "https" not in notifier.messages[0][0]
 
 
 def test_explicit_opening_strategy_uses_dragon_board_reason() -> None:

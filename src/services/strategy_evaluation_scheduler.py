@@ -9,7 +9,7 @@ from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
 from src.core.trading_calendar import is_market_open
-from src.services.strategy_evaluation_service import StrategyEvaluationService
+from src.services.strategy_evaluation_service import StrategyEvaluationService, strategy_display_names
 from src.services.strategy_outcome_service import StrategyOutcomeService
 
 logger = logging.getLogger(__name__)
@@ -37,8 +37,8 @@ class StrategyEvaluationScheduler:
         task_launcher: Callable[[Callable[[], None]], None] = _launch_daemon,
     ) -> None:
         self.config_provider = config_provider
-        self.daily_service = daily_service or StrategyEvaluationService()
-        self.outcome_service = outcome_service or StrategyOutcomeService()
+        self.daily_service = daily_service
+        self.outcome_service = outcome_service
         self.notifier = notifier
         self.trading_day_provider = trading_day_provider
         self.task_launcher = task_launcher
@@ -60,14 +60,24 @@ class StrategyEvaluationScheduler:
             "intraday_1000": "盘中",
         }
         cohort = str(result.get("cohort") or result.get("summary", {}).get("cohort") or "")
+        status = {"completed": "完成", "partial": "部分完成", "failed": "失败"}.get(result.get("status"), "未知")
         lines = [
             f"🧪 全策略{labels.get(cohort, '')}选股",
-            f"状态：{result.get('status')}",
+            f"状态：{status}",
             f"完成：{result.get('completed_strategy_count', 0)}/{result.get('strategy_count', 0)}",
         ]
-        for strategy, picks in (result.get("summary", {}).get("strategies", {}) or {}).items():
+        summary = result.get("summary") or {}
+        names = strategy_display_names()
+        failures = summary.get("failures") or {}
+        if "snapshot_unavailable" in failures.values():
+            lines.append("行情不可用或缺少必需字段，本批未能选股。")
+        elif failures:
+            lines.append("执行失败：" + "、".join(names.get(name, name) for name in failures))
+        if cohort in ("opening_0945", "intraday_1000") and summary.get("strategies") and not summary.get("benchmark_entry"):
+            lines.append("同期指数缺失，本批不参与收益排名。")
+        for strategy, picks in (summary.get("strategies") or {}).items():
             codes = "、".join(item.get("stock_code", "") for item in picks)
-            lines.append(f"{strategy}：{codes or '-'}")
+            lines.append(f"{names.get(strategy, strategy)}：{codes or '-'}")
         return "\n".join(lines)
 
     def _is_last_trading_day_of_week(self, current_date: Any) -> bool:
@@ -79,7 +89,11 @@ class StrategyEvaluationScheduler:
 
     def _run_cohort(self, day: Any, cohort: str, config: Any, errors: list[str]) -> None:
         try:
-            result = self.daily_service.run_cohort(day, cohort)
+            service = self.daily_service or StrategyEvaluationService(
+                top_n=config.strategy_evaluation_top_n,
+                benchmark_code=config.strategy_evaluation_benchmark,
+            )
+            result = service.run_cohort(day, cohort)
             if getattr(config, "strategy_evaluation_daily_notify", True):
                 notification_error = ""
                 try:
@@ -92,7 +106,7 @@ class StrategyEvaluationScheduler:
                 except Exception as exc:  # noqa: BLE001 - persist the failed attempt.
                     success = False
                     notification_error = str(exc)
-                recorder = getattr(self.daily_service, "record_notification_status", None)
+                recorder = getattr(service, "record_notification_status", None)
                 if callable(recorder):
                     recorder(
                         result,
@@ -105,7 +119,8 @@ class StrategyEvaluationScheduler:
 
     def _run_outcomes(self, day: Any, config: Any, errors: list[str]) -> None:
         try:
-            self.outcome_service.run_due(
+            service = self.outcome_service or StrategyOutcomeService(cost_bps=config.strategy_evaluation_cost_bps)
+            service.run_due(
                 day,
                 horizons=list(getattr(config, "strategy_evaluation_horizons", [1, 3, 5])),
             )
@@ -120,14 +135,15 @@ class StrategyEvaluationScheduler:
                     "intraday_1000": "盘中策略榜",
                 }
                 for cohort, label in cohort_labels.items():
-                    board = self.outcome_service.get_leaderboard(
+                    board = service.get_leaderboard(
                         "5d", window=20, cohort=cohort
                     )
                     ranked = [item for item in board.get("items", []) if item.get("rank")]
                     lines.append(f"【{label}】")
                     lines.extend(
-                        f"{item['rank']}. {item['strategy']} "
-                        f"超额{item['avg_excess_return_pct']:+.2f}%"
+                        f"{item['rank']}. {item.get('display_name') or item['strategy']} "
+                        f"净超额{item['net_excess_pct']:+.2f}% · 波动{item['excess_volatility_pct']:.2f}%"
+                        + (" · 连续跑输" if item["underperforming"] else "")
                         for item in ranked[:5]
                     )
                     if not ranked:

@@ -45,7 +45,7 @@ _EVENT_TYPE_LABELS: Dict[str, str] = {
     "support_breach": "支撑跌破",
     "portfolio_watch": "持仓盯盘",
     "dynamic_screening": "动态选股",
-    "strategy_evaluation": "盘前策略",
+    "strategy_evaluation": "策略评测",
     "strategy_outcome": "策略后验",
     "decision_signal": "决策信号",
     "system_failure": "系统故障",
@@ -80,10 +80,10 @@ def infer_event_type(content: str) -> str:
     text = content or ""
     if "盯盘" in text or "交易计划" in text:
         return "portfolio_watch"
-    if "选股" in text or "题材" in text:
-        return "dynamic_screening"
     if "盘前评测" in text or "策略周榜" in text or "全策略" in text:
         return "strategy_evaluation"
+    if "选股" in text or "题材" in text:
+        return "dynamic_screening"
     if "A股短线趋势" in text or "大盘" in text:
         return "market_state"
     return "general"

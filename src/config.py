@@ -1758,6 +1758,7 @@ class Config:
     strategy_evaluation_enabled: bool = False
     strategy_evaluation_time: str = "09:25"
     strategy_evaluation_top_n: int = 5
+    strategy_evaluation_cost_bps: int = 15
     strategy_evaluation_horizons: List[int] = field(default_factory=lambda: [1, 3, 5])
     strategy_evaluation_benchmark: str = "000300"
     strategy_evaluation_daily_notify: bool = True
@@ -2898,6 +2899,10 @@ class Config:
             strategy_evaluation_top_n=parse_env_int(
                 os.getenv('STRATEGY_EVALUATION_TOP_N'), 5,
                 field_name='STRATEGY_EVALUATION_TOP_N', minimum=1, maximum=20,
+            ),
+            strategy_evaluation_cost_bps=parse_env_int(
+                os.getenv('STRATEGY_EVALUATION_COST_BPS'), 15,
+                field_name='STRATEGY_EVALUATION_COST_BPS', minimum=0, maximum=1000,
             ),
             strategy_evaluation_horizons=_parse_strategy_evaluation_horizons(
                 os.getenv('STRATEGY_EVALUATION_HORIZONS', '1,3,5')

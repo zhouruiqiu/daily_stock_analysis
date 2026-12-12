@@ -26,6 +26,7 @@ class IntradaySessionConfigTest(TestCase):
             "STRATEGY_EVALUATION_ENABLED": "true",
             "STRATEGY_EVALUATION_TIME": "09:25",
             "STRATEGY_EVALUATION_TOP_N": "5",
+            "STRATEGY_EVALUATION_COST_BPS": "0",
             "STRATEGY_EVALUATION_HORIZONS": "5,1,3,3",
         }
 
@@ -42,6 +43,7 @@ class IntradaySessionConfigTest(TestCase):
         self.assertTrue(config.strategy_evaluation_enabled)
         self.assertEqual(config.strategy_evaluation_time, "09:25")
         self.assertEqual(config.strategy_evaluation_top_n, 5)
+        self.assertEqual(config.strategy_evaluation_cost_bps, 0)
         self.assertEqual(config.strategy_evaluation_horizons, [1, 3, 5])
 
 

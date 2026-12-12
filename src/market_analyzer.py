@@ -809,10 +809,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             # 使用 DataFetcherManager 获取指数行情（按 region 切换）。
             # require_realtime=True 跳过日线型数据源（如 Tushare index_daily），
             # 避免收盘后当日 bar 未更新时把上一交易日行情当作"今日"复盘。
-            data_list = self.data_manager.get_main_indices(
-                region=self.region,
-                require_realtime=True,
-            )
+            if self.region == "cn":
+                data_list = self.data_manager.get_main_indices(region="cn", require_realtime=True)
+            else:
+                data_list = self.data_manager.get_main_indices(region=self.region)
 
             if data_list:
                 for item in data_list:

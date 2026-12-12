@@ -46,7 +46,7 @@ class RiskProfile:
     position_cap_normal: float = 0.15       # 普通单股上限
     position_cap_high_vol: float = 0.10     # 高波动（创业板/科创）上限
     position_cap_defensive: float = 0.20    # 防守型大盘股上限（预留）
-    industry_cap: float = 0.30              # 同行业/主题上限（依赖行业映射，v1 暂不自动判定）
+    industry_cap: float = 0.30              # 已识别行业占账户净值的上限
     min_cash_pct: float = 0.20              # 最低现金比例
     lot_size: int = 100                     # A 股交易单位
     target_exposure_sustained_up: float = 0.80

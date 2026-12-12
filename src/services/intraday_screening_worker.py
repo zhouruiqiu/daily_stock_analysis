@@ -123,7 +123,7 @@ class IntradayScreeningWorker:
                 "⚠️ 盘中动态选股执行失败\n"
                 f"⏰ {executed_at.strftime('%Y-%m-%d %H:%M')}\n"
                 f"策略：{_STRATEGY_LABEL[selected_strategy]}\n"
-                f"原因：{exc}"
+                "原因：行情或策略执行异常，请查看服务日志。"
             )
 
         try:
@@ -176,6 +176,8 @@ class IntradayScreeningWorker:
         degradation = [str(item) for item in result.get("degradation") or [] if item]
         if any("LLM ranking failed" in item for item in degradation):
             lines.append("降级：LLM不可用，已使用量化分回退")
-        elif degradation:
-            lines.append("降级提示：" + "；".join(degradation[:2]))
+        if result.get("stale") or any("stale" in item.lower() for item in degradation):
+            lines.append("注意：行情来自历史缓存，可能滞后。")
+        elif any("Snapshot source fallback" in item for item in degradation):
+            lines.append("部分行情源不可用，已切换备用源。")
         return "\n".join(lines)

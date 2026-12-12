@@ -467,9 +467,10 @@ def test_pipeline_auto_hydrates_open_local_portfolio_position_without_network_ca
         PortfolioService,
         "_fetch_realtime_position_price",
         side_effect=AssertionError("realtime network call must not happen during auto-hydration"),
-    ):
+    ), patch.object(PortfolioService, "_prefetch_position_names") as names:
         hydrated = pipeline._resolve_local_portfolio_context("600519")
 
+    names.assert_not_called()
     assert hydrated is not None
     assert hydrated["account_id"] == account_id
     assert hydrated["account_name"] == "Main CN"

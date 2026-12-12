@@ -285,6 +285,40 @@ class TradingPlanDecisionTest(TestCase):
         )
         item = plan.items[0]
         self.assertTrue(any("补仓" in reason for reason in item.blocking_reasons))
+        self.assertEqual(item.max_additional_quantity, 0)
+        self.assertIsNone(item.entry_condition)
+
+    def test_industry_capacity_is_shared_and_daily_prices_are_loaded_once(self):
+        positions = [
+            dict(self._position(code, 300, 30, 9000, pnl=1), industry="银行")
+            for code in ("600001", "600002", "600003")
+        ]
+        service = _service(_fake_db(), _Snapshot(100000, 27000, 73000, positions), price=30, supports=(28,))
+        calls = []
+
+        def daily(code, days):
+            calls.append(code)
+            return pd.DataFrame({
+                "date": pd.bdate_range("2026-07-01", periods=30),
+                "close": [30 + (i % 3) for i in range(30)], "low": [28] * 30,
+            }), "test"
+
+        service._data_fetcher.get_daily_data = daily
+        plan = service.build_plan()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sum(item.max_additional_quantity for item in plan.items), 100)
+        self.assertTrue(any("相关性较高" in note for note in plan.limitations))
+        self.assertTrue(any("行业" in reason for reason in plan.items[1].blocking_reasons))
+        self.assertNotIn("0.80", format_trading_plan_digest(plan))
+        self.assertNotIn("银行", format_trading_plan_digest(plan))
+
+    def test_disjoint_dates_do_not_produce_a_correlation_warning(self):
+        frames = {code: pd.DataFrame({
+            "date": pd.bdate_range(start, periods=30), "close": [10 + (i % 3) for i in range(30)],
+        }) for code, start in [("600001", "2026-01-05"), ("600002", "2026-04-01")]}
+        notes = PortfolioTradingPlanService._correlation_notes(frames)
+        self.assertTrue(any("无法判断" in note for note in notes))
+        self.assertFalse(any("相关性较高" in note for note in notes))
 
     def test_disclaimer_always_present(self) -> None:
         plan = self._plan(100_000, 50_000, 50_000, [])

@@ -121,3 +121,51 @@ def test_intraday_cohort_requests_realtime_snapshot_mode():
     service.run_cohort(date(2026, 8, 19), "intraday_1000")
 
     assert requested == ["intraday_1000"]
+
+
+def test_failed_snapshot_closes_the_run_without_publishing_provider_errors():
+    from src.services.strategy_evaluation_scheduler import StrategyEvaluationScheduler
+    from src.services.notification_digest_service import infer_event_type
+
+    def unavailable(day):
+        raise RuntimeError("502 Bad Gateway https://example.invalid/provider")
+
+    db = _Db()
+    service = StrategyEvaluationService(
+        db_manager=db, strategy_loader=lambda: ["alpha", "beta"], snapshot_provider=unavailable,
+    )
+    result = service.run_daily(date(2026, 8, 19))
+    assert db.run["status"] == "failed" and db.run["failed_strategy_count"] == 2
+    message = StrategyEvaluationScheduler._daily_message(result)
+    assert "行情不可用" in message and "https" not in message
+    assert infer_event_type(message) == "strategy_evaluation"
+
+
+def test_cohort_uses_required_volume_ratio_and_prior_exchange_session(monkeypatch):
+    from src.services.screening import snapshot
+    from src.services.screening.config import get_screening_env_value
+
+    calls = []
+
+    def fetch(source):
+        calls.append((source, get_screening_env_value("TUSHARE_TRADE_DATE")))
+        frame = pd.DataFrame([{"name": "A", "code": "600001", "change_pct": 1, "price": 12,
+                               "amount": 1500000, "total_mv": 1e9, "turnover_rate": 2, "pe_ratio": 8,
+                               "pb_ratio": 2}])
+        if source != "sina":
+            frame["volume_ratio"] = 2
+        frame.attrs["snapshot_mode"] = "eod" if source == "tushare" else "realtime"
+        return frame
+
+    monkeypatch.setenv("SNAPSHOT_SOURCE_PRIORITY", "tushare,sina,efinance")
+    monkeypatch.setattr(snapshot, "fetch_cn_snapshot", fetch)
+    monkeypatch.setattr(snapshot, "_SOURCE_HEALTH", {})
+    monkeypatch.setattr(StrategyEvaluationService, "_benchmark_entry", lambda self: 4200.0)
+    service = StrategyEvaluationService(db_manager=_Db())
+    for cohort in ("opening_0945", "intraday_1000"):
+        frame = service._load_snapshot(date(2026, 8, 17), cohort=cohort)
+        assert frame.attrs["snapshot_source"] == "efinance"
+        assert frame.attrs["benchmark_entry"] == 4200.0
+    service._load_snapshot(date(2026, 8, 17))
+    assert calls[0][0] == "sina"
+    assert calls[-1] == ("tushare", "20260814")

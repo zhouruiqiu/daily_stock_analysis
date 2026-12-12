@@ -434,15 +434,18 @@ class PortfolioRiskService:
             cls._belong_boards_cache.clear()
 
     def _fetch_belong_boards(self, symbol: str) -> List[Dict[str, Any]]:
-        cls = self.__class__
+        return self.cached_belong_boards(symbol, self._get_data_manager)
+
+    @classmethod
+    def cached_belong_boards(cls, symbol: str, manager_provider) -> List[Dict[str, Any]]:
         now = time.monotonic()
         with cls._belong_boards_cache_lock:
             cached = cls._belong_boards_cache.get(symbol)
         if cached and cached[0] > now:
             return [dict(item) for item in cached[1]]
 
-        manager = self._get_data_manager()
-        if manager is None:
+        manager = manager_provider()
+        if not hasattr(manager, "get_belong_boards"):
             return []
         result = manager.get_belong_boards(symbol)
         if not isinstance(result, list):
@@ -460,7 +463,7 @@ class PortfolioRiskService:
         return result
 
     @staticmethod
-    def _pick_primary_board_name(boards: List[Dict[str, Any]]) -> Optional[str]:
+    def _pick_primary_board_name(boards: List[Dict[str, Any]], *, industry_only: bool = False) -> Optional[str]:
         if not boards:
             return None
 
@@ -478,7 +481,7 @@ class PortfolioRiskService:
             if "行业" in type_text or "industry" in type_text:
                 preferred = name
                 break
-        return preferred or fallback
+        return preferred if industry_only else preferred or fallback
 
     def _get_data_manager(self):
         if self._data_manager is not None:

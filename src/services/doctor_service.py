@@ -75,6 +75,8 @@ _NOTIFICATION_NON_SIGNAL_KEYS = frozenset({
     # These values have non-empty defaults and do not enable a channel.
     "WEBHOOK_VERIFY_SSL",
     "WECHAT_MSG_TYPE",
+    "WECHAT_WORK_MSG_TYPE",
+    "WECHAT_WORK_MAX_BYTES",
     "FEISHU_DOMAIN",
     "FEISHU_RECEIVE_ID_TYPE",
     "EMAIL_SENDER_NAME",

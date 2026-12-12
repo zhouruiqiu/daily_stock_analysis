@@ -1302,9 +1302,8 @@ class PortfolioService:
             if active_symbols
             else None
         )
-        name_map = self._prefetch_position_names(
-            symbol for symbol, _, _ in keys
-        )
+        # Offline snapshots must not trigger remote name lookups.
+        name_map = self._prefetch_position_names(active_symbols) if active_symbols else {}
 
         for key in sorted(keys):
             symbol, market, currency = key

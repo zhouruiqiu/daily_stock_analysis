@@ -150,8 +150,9 @@ def strategy_evaluation_leaderboard(
         pattern="^(preopen_previous_close|opening_0945|intraday_1000)$",
     ),
     db: DatabaseManager = Depends(get_database_manager),
+    config: Config = Depends(get_config_dep),
 ) -> Dict[str, Any]:
-    return StrategyOutcomeService(db_manager=db).get_leaderboard(
+    return StrategyOutcomeService(db_manager=db, cost_bps=config.strategy_evaluation_cost_bps).get_leaderboard(
         horizon,
         window=window,
         cohort=cohort,

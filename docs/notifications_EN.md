@@ -4,6 +4,12 @@ This document specifies the P0–P7 notification baseline: supported channels, c
 
 - **Scope summary**: P0 establishes diagnostics & contract baselines; P1 adds live single-channel Web tests; P2 standardizes body templates; P3 adds `report` / `alert` / `system_error` routing; P4 introduces in-process dedup/cooldown/quiet hours/severity filtering; P5 strengthens test redaction and per-channel batch failure isolation; P6-A adds `ntfy`; P6-C adds `Gotify`; P6-D evaluates WebPush / Apprise without adding dependencies; P7 automates the Actions env mapping check without adding runtime dependencies, per-URL templates, cross-process persistence, daily digests, or retry loops.
 
+## Strategy evaluation and trading plans
+
+With `STRATEGY_EVALUATION_ENABLED=true`, the three cohorts run at 09:25, 09:45 and 10:00 Shanghai time by default. Daily summaries distinguish unavailable quotes, failed strategies and empty selections. Intraday cohorts require a contemporaneous index for ranking. Screening alerts omit raw provider URLs. The weekly T+5 board reports net excess returns and volatility over the last 20 batches and flags three consecutive negative net excess results. The simulated round-trip cost defaults to 15 basis points via `STRATEGY_EVALUATION_COST_BPS`. The factor comparison on the Web leaderboard does not change live picks.
+
+The Web trading plan shares available capacity across positions and known industries, with a default industry limit of 30% of equity. It flags same-day return correlations of at least 0.80 with at least 20 paired observations in a 60-session window. Missing data is disclosed. The plan retains the 8% drawdown lock, hides account details in notifications and never places orders.
+
 ## Channel Baseline
 
 | Channel | Type | Minimal Keys | Advanced Keys | Notes |
