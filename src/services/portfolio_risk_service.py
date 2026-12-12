@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import date, timedelta
@@ -512,6 +513,14 @@ class PortfolioRiskService:
             account_id=account_id,
             lookback_days=lookback_days,
         )
+        # Skip incomplete days as a whole, including in multi-account views.
+        invalid_days = set()
+        for row in rows:
+            payload = json.loads(row.payload or "{}")
+            if any(not pos.get("price_available", True) or pos.get("price_stale")
+                   for pos in payload.get("positions", [])):
+                invalid_days.add(row.snapshot_date)
+        rows = [row for row in rows if row.snapshot_date not in invalid_days]
         if not rows:
             return {
                 "series_points": 0,
@@ -569,7 +578,32 @@ class PortfolioRiskService:
         peak = 0.0
         max_drawdown = 0.0
         current_drawdown = 0.0
-        for _, equity in series:
+        transfers: Dict[str, float] = {}
+        for aid in {row.account_id for row in rows}:
+            for event in self.repo.list_cash_ledger(aid, as_of=as_of_date):
+                if event.event_date <= rows[0].snapshot_date:
+                    continue
+                later = valid_fx_dates_by_currency.get(event.currency, [])
+                rate_date = next((d for d in later if d >= event.event_date), as_of_date)
+                amount, stale, method = self.portfolio_service.convert_amount(
+                    amount=event.amount, from_currency=event.currency, to_currency="CNY",
+                    as_of_date=event.event_date,
+                )
+                stale_flag |= stale
+                if method == "fallback_1_to_1":
+                    amount, _, _ = self.portfolio_service.convert_amount(
+                        amount=event.amount, from_currency=event.currency, to_currency="CNY",
+                        as_of_date=rate_date,
+                    )
+                key = event.event_date.isoformat()
+                transfers[key] = transfers.get(key, 0) + (amount if event.direction == "in" else -amount)
+
+        previous = series[0][0]
+        for day, equity in series:
+            flow = sum(amount for key, amount in transfers.items() if previous < key <= day)
+            if flow and equity >= 0 and equity - flow > 0:
+                peak *= equity / (equity - flow)
+            previous = day
             peak = max(peak, equity)
             if peak <= 0:
                 drawdown = 0.0
@@ -597,7 +631,8 @@ class PortfolioRiskService:
             for pos in account.get("positions", []):
                 avg_cost = float(pos.get("avg_cost", 0.0) or 0.0)
                 last_price = float(pos.get("last_price", 0.0) or 0.0)
-                if avg_cost <= 0:
+                if (avg_cost <= 0 or last_price <= 0 or pos.get("price_stale")
+                        or not pos.get("price_available", True)):
                     continue
                 loss_pct = max(0.0, (avg_cost - last_price) / avg_cost * 100.0)
                 if loss_pct < near_threshold:

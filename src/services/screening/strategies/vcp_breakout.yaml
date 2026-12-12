@@ -1,0 +1,22 @@
+# Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# Licensed under Apache-2.0 and modified for daily_stock_analysis.
+name: vcp_breakout
+display_name: VCP收敛突破
+description: 均线向上，前10日相对前20日振幅收至70%以下，当日成交量达到前20日均量1.5倍且收盘突破前高
+version: "1.0"
+category: trend
+tags: [vcp_breakout, experimental]
+analysis_skills: [vcp_breakout]
+evaluation_profile: {cohort: preopen_previous_close, risk_tier: high, max_position_pct: 0.08}
+style:
+  risk_profile: aggressive
+  holding_period: swing
+  market_regime: [risk_on, trend]
+  ui_badge: VCP收敛突破
+screening:
+  enabled: true
+  market_scope: [cn]
+  selection_rule: vcp_breakout
+  hard_filters: {exclude_st: true, amount_min: 100000000, price_min: 0.01, market_cap_min: 1}
+  factor_weights: {activity: 1.0}
+  max_output: 5

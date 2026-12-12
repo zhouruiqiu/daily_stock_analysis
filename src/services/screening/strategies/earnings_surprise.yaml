@@ -1,0 +1,22 @@
+# Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# Licensed under Apache-2.0 and modified for daily_stock_analysis.
+name: earnings_surprise
+display_name: 财报超预期
+description: 近90天披露的盈利公司，实际归母净利润超过同报告期事前公司预告上限至少5%，按超出幅度排序
+version: "1.0"
+category: trend
+tags: [earnings_surprise, experimental]
+analysis_skills: [expectation_repricing]
+evaluation_profile: {cohort: preopen_previous_close, risk_tier: medium, max_position_pct: 0.10}
+style:
+  risk_profile: balanced
+  holding_period: swing
+  market_regime: [earnings, trend]
+  ui_badge: 财报超预期
+screening:
+  enabled: true
+  market_scope: [cn]
+  selection_rule: earnings_surprise
+  hard_filters: {exclude_st: true, amount_min: 100000000, price_min: 0.01}
+  factor_weights: {momentum: 1.0}
+  max_output: 5

@@ -157,6 +157,7 @@ def test_cohort_uses_required_volume_ratio_and_prior_exchange_session(monkeypatc
         frame.attrs["snapshot_mode"] = "eod" if source == "tushare" else "realtime"
         return frame
 
+    monkeypatch.setenv("TUSHARE_TOKEN", "test")
     monkeypatch.setenv("SNAPSHOT_SOURCE_PRIORITY", "tushare,sina,efinance")
     monkeypatch.setattr(snapshot, "fetch_cn_snapshot", fetch)
     monkeypatch.setattr(snapshot, "_SOURCE_HEALTH", {})
@@ -169,3 +170,58 @@ def test_cohort_uses_required_volume_ratio_and_prior_exchange_session(monkeypatc
     service._load_snapshot(date(2026, 8, 17))
     assert calls[0][0] == "sina"
     assert calls[-1] == ("tushare", "20260814")
+
+
+def test_etf_is_independent_and_preopen_retry_preserves_successful_picks():
+    db = _Db()
+    db.get_strategy_evaluation_run = lambda _: db.run
+    calls = []
+
+    def run(strategy, **kwargs):
+        calls.append(strategy)
+        return SimpleNamespace(picks=[SimpleNamespace(code="510300" if strategy == "etf_rotation" else "600036")])
+
+    service = StrategyEvaluationService(
+        db_manager=db, strategy_loader=lambda: ["alpha", "etf_rotation"],
+        snapshot_provider=lambda day: (_ for _ in ()).throw(TimeoutError()), screen_runner=run,
+    )
+    day = date(2026, 8, 19)
+    first = service.run_daily(day)
+    assert first["status"] == "partial"
+    assert first["summary"]["failures"] == {"alpha": "snapshot_unavailable"}
+    service.snapshot_provider = lambda day: pd.DataFrame([{"code": "600036"}])
+    assert service.run_daily(day)["status"] == "completed"
+    assert service.run_daily(day)["completed_strategy_count"] == 2
+    assert calls == ["etf_rotation", "alpha"]
+    assert db.picks["etf_rotation"][0]["stock_code"] == "510300"
+
+
+def test_intraday_retry_cannot_mix_entry_prices():
+    db = _Db()
+    db.get_strategy_evaluation_run = lambda _: db.run
+    snap = pd.DataFrame()
+    snap.attrs["benchmark_entry"] = 4200
+
+    def run(strategy, **kwargs):
+        if strategy == "missing":
+            raise RuntimeError("no data")
+        return SimpleNamespace(picks=[SimpleNamespace(code="600036", price=32)])
+
+    service = StrategyEvaluationService(
+        db_manager=db, strategy_loader=lambda: dict.fromkeys(["alpha", "missing"], "intraday_1000"),
+        snapshot_provider=lambda day: snap, screen_runner=run,
+    )
+    day = date(2026, 8, 19)
+    assert service.run_cohort(day, "intraday_1000")["status"] == "partial"
+    snap.attrs["benchmark_entry"] = 4400
+    assert service.run_cohort(day, "intraday_1000")["summary"]["benchmark_entry"] == 4200
+
+
+def test_empty_tushare_calendar_uses_the_last_completed_session(monkeypatch):
+    from src.services.screening.config import screening_runtime_env
+    from src.services.screening.snapshot import _resolve_tushare_trade_date
+
+    pro = SimpleNamespace(trade_cal=lambda **kwargs: pd.DataFrame())
+    monkeypatch.setattr("src.core.trading_calendar.get_effective_trading_date", lambda market: date(2026, 8, 14))
+    with screening_runtime_env({}):
+        assert _resolve_tushare_trade_date(pro) == "20260814"

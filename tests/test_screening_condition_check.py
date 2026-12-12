@@ -281,3 +281,23 @@ def test_unusable_data_is_conservatively_unknown_even_when_legacy_predicate_pass
     checks = check_hard_filters(row, filters)
     assert checks[0]["status"] == "missing"
     assert checks[0]["passed"] is None
+
+
+def test_single_snapshot_cannot_confirm_relative_strength(client):
+    response = client.post("/api/v1/screening/screen/check", json={
+        "strategy": "low_vol_relative_strength", "snapshot": SNAPSHOT,
+    })
+    assert response.status_code == 200
+    assert not response.json()["passed"]
+    assert response.json()["checks"][-1]["missing_reason"] == "requires_full_screening"
+
+
+def test_manual_evaluation_rejects_weekend_before_starting_a_batch(client, monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setattr("src.core.trading_calendar.get_market_now", lambda _: datetime(2026, 12, 12, 10))
+    client.app.dependency_overrides[get_config_dep] = lambda: Config(strategy_evaluation_enabled=True)
+    client.app.dependency_overrides[screening.get_database_manager] = lambda: object()
+    response = client.post("/api/v1/screening/evaluation/run-now")
+    assert response.status_code == 409
+    assert "strategy_evaluation_not_trading_day" in response.text

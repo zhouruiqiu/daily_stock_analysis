@@ -37,8 +37,16 @@ export const BUILTIN_STRATEGY_TEXT: Record<string, Record<UiLanguage, StrategyTe
     en: { name: 'Chan Theory', description: 'Uses Chan Theory strokes, segments and pivots to judge trend level, buy/sell points and divergence signals.' },
   },
   dragon_head: {
-    zh: { name: '龙头策略', description: '板块轮动中识别龙头股。适用于板块启动或行业催化剂出现时。' },
-    en: { name: 'Dragon Head', description: 'Identifies sector-leading stocks during sector rotation. Suited to sector breakouts or new industry catalysts.' },
+    zh: { name: '龙头战法', description: '识别题材龙头与连板梯队节奏，覆盖首板介入、连板接力、断板/炸板应对的完整龙头实战框架。' },
+    en: { name: 'Sector Leaders', description: 'Identifies theme leaders and tracks consecutive limit-up moves, including first signals and failed breakouts.' },
+  },
+  market_timing: {
+    zh: { name: '大盘择时', description: '通过指数位置、两市成交额、涨跌停家数判断市场环境，决定整体仓位水位。任何个股决策都必须先过大盘择时这一关。' },
+    en: { name: 'Market Timing', description: 'Uses index levels, turnover and limit-up and limit-down counts to assess market conditions and guide portfolio exposure.' },
+  },
+  risk_audit: {
+    zh: { name: '防雷排雷', description: '交易前风险筛查，覆盖商誉减值、股权质押、应收账款恶化、大股东减持、监管问询等 A 股四大雷区。命中任一高危信号即一票否决，覆盖所有看多逻辑。' },
+    en: { name: 'Pre-trade Risk Review', description: 'Checks for goodwill impairment, share pledges, deteriorating receivables, insider selling and regulatory inquiries. A critical warning overrides bullish signals.' },
   },
   emotion_cycle: {
     zh: { name: '情绪周期', description: '基于市场情绪、换手率与量价结构，识别情绪低点（恐慌底）与情绪高点（狂热顶），逆情绪布局。' },
@@ -128,6 +136,8 @@ const STRATEGY_CATEGORY_MAP: Record<string, Exclude<StrategyCategoryId, 'all'>> 
   vcp_breakout: 'quant',
   bull_trend: 'trend',
   dragon_head: 'trend',
+  market_timing: 'framework',
+  risk_audit: 'framework',
   ma_golden_cross: 'trend',
   shrink_pullback: 'trend',
   volume_breakout: 'trend',

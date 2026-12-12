@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -35,6 +36,36 @@ class MarketTrendSnapshot:
 class _MarketSample:
     sampled_at: datetime
     values: Dict[str, float]
+
+
+def publish_trend(db, snapshot: MarketTrendSnapshot) -> None:
+    from src.storage import IntradayMarketState
+    from src.core.trading_calendar import get_market_now
+
+    sampled_at = get_market_now("cn", snapshot.sampled_at).replace(tzinfo=None)
+    state = snapshot.state.value
+    if snapshot.valid_index_count < 2 or len(snapshot.cumulative_changes) < 2:
+        state = "unknown"
+    with db.session_scope() as session:
+        previous = session.get(IntradayMarketState, "cn")
+        if previous is None or previous.sampled_at <= sampled_at:
+            session.merge(IntradayMarketState(market="cn", sampled_at=sampled_at, state=state))
+
+
+def read_trend(db, interval: int, now: Optional[datetime] = None) -> str:
+    """Do not let yesterday's or the morning's signal authorize new positions."""
+    from src.storage import IntradayMarketState
+    from src.core.trading_calendar import get_market_now
+
+    current = get_market_now("cn", now).replace(tzinfo=None)
+    with db.session_scope() as session:
+        latest = session.get(IntradayMarketState, "cn")
+        if latest is None or latest.sampled_at.date() != current.date():
+            return "unknown"
+        age = (current - latest.sampled_at).total_seconds()
+        if (latest.sampled_at.hour < 12) != (current.hour < 12) or not 0 <= age <= max(20, 2 * interval) * 60:
+            return "unknown"
+        return latest.state
 
 
 class IntradayMarketMonitor:
@@ -87,7 +118,7 @@ class IntradayMarketMonitor:
                 current = float(row.get("current"))
             except (TypeError, ValueError):
                 continue
-            if current > 0:
+            if math.isfinite(current) and current > 0:
                 values[name] = current
         return values
 
@@ -102,7 +133,8 @@ class IntradayMarketMonitor:
                 change_pct = float(row.get("change_pct"))
             except (TypeError, ValueError):
                 continue
-            changes[name] = change_pct
+            if math.isfinite(change_pct):
+                changes[name] = change_pct
         return changes
 
     def run_once(self, now: Optional[datetime] = None) -> MarketTrendSnapshot:
@@ -121,6 +153,9 @@ class IntradayMarketMonitor:
 
         previous = self.current_state
         state, changes = self._classify(daily_changes)
+        # Missing quotes cannot confirm that a previous downtrend has ended.
+        if len(changes) < 2 and previous == MarketTrendState.SUSTAINED_DOWN:
+            state = previous
         self.current_state = state
         snapshot = MarketTrendSnapshot(
             state=state,

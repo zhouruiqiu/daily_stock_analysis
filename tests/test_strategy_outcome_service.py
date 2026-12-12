@@ -11,13 +11,13 @@ class _Db:
         self.outcomes = {}
     def list_strategy_evaluation_runs(self, limit=365):
         return [{"run_id":"r1","selection_date":date(2026,8,19),"benchmark_code":"000300"}]
-    def list_strategy_evaluation_picks(self, run_id=None, strategy=None):
+    def list_strategy_evaluation_picks(self, run_id=None, strategy=None, run_ids=None):
         return [{"id":1,"run_id":"r1","strategy":"alpha","stock_code":"600036"}]
     def upsert_strategy_evaluation_outcome(self, payload):
         key=(payload["pick_id"],payload["horizon"]); current=self.outcomes.get(key)
         if current and current["status"] != "pending": return current
         self.outcomes[key]=dict(payload); return self.outcomes[key]
-    def list_strategy_evaluation_outcomes(self, status=None):
+    def list_strategy_evaluation_outcomes(self, status=None, **filters):
         values=list(self.outcomes.values())
         return [x for x in values if not status or x["status"]==status]
 
@@ -45,6 +45,30 @@ def test_leaderboard_waits_for_five_complete_days():
     board=service.get_leaderboard("5d",window=20)
     assert board["items"][0]["rank"] is None
     assert board["items"][0]["sample_status"]=="insufficient"
+
+
+def test_five_batch_window_keeps_five_due_days_while_showing_new_picks():
+    from datetime import timedelta
+
+    db = _Db()
+    days = StrategyOutcomeService._trade_days(date(2026, 8, 3), 11)
+    db.list_strategy_evaluation_runs = lambda limit: [
+        {"run_id": str(i), "selection_date": days[i]} for i in reversed(range(11))
+    ]
+    db.list_strategy_evaluation_picks = lambda **kw: [
+        {"id": i, "run_id": str(i), "strategy": "alpha"} for i in range(11)
+    ]
+    for i in range(6):
+        db.outcomes[i] = {"pick_id": i, "horizon": "5d", "status": "evaluated",
+                          "stock_return_pct": 2.0, "excess_return_pct": 1.0 if i else -20.0}
+    service = StrategyOutcomeService(db_manager=db, cost_bps=0)
+    board = service.get_leaderboard("5d", window=5, as_of_date=days[-1])
+    item = board["items"][0]
+    assert item["rank"] == 1 and item["complete_days"] == 5 and item["net_excess_pct"] == 1
+    assert item["pending_days"] == board["upcoming_batches"] == 5
+    # Once due, missing quotes consume a slot and must not be replaced with older winners.
+    later = service.get_leaderboard("5d", window=5, as_of_date=days[-1] + timedelta(days=1))
+    assert later["items"][0]["complete_days"] == 4 and later["items"][0]["rank"] is None
 
 
 def test_real_calendar_returns_entry_plus_requested_forward_sessions():
@@ -89,6 +113,8 @@ def test_leaderboard_surfaces_selected_strategy_while_outcomes_are_pending():
         "unavailable_days": 0,
         "failed_days": 0,
         "evaluated_count": 0,
+        "empty_days": 0, "pending_days": 1, "late_days": 0,
+        "simulation": None, "market_breakdown": [], "coverage_pct": None,
         "avg_return_pct": None,
         "avg_excess_return_pct": None,
         "positive_rate_pct": None,
@@ -121,7 +147,7 @@ def test_leaderboard_includes_empty_and_failed_strategies_from_run_summary():
     assert [item["strategy"] for item in board["items"]] == [
         "alpha", "broken_strategy", "empty_strategy",
     ]
-    assert all(item["sample_status"] == "pending" for item in board["items"])
+    assert [item["sample_status"] for item in board["items"]] == ["pending", "pending", "empty"]
 
 
 def test_intraday_cohort_uses_recorded_selection_price_as_entry():
@@ -133,7 +159,7 @@ def test_intraday_cohort_uses_recorded_selection_price_as_entry():
         "benchmark_code": "000300",
         "summary": {"cohort": "intraday_1000", "benchmark_entry": 102.0},
     }]
-    db.list_strategy_evaluation_picks = lambda run_id=None, strategy=None: [{
+    db.list_strategy_evaluation_picks = lambda run_id=None, strategy=None, run_ids=None: [{
         "id": 1,
         "run_id": "r1",
         "strategy": "capital_heat",
@@ -185,7 +211,7 @@ def test_leaderboard_filters_strategies_by_cohort():
             "summary": {"cohort": "opening_0945", "strategies": {"dragon_board": []}},
         },
     ]
-    db.list_strategy_evaluation_picks = lambda run_id=None, strategy=None: [
+    db.list_strategy_evaluation_picks = lambda run_id=None, strategy=None, run_ids=None: [
         {"id": 1, "run_id": "preopen-run", "strategy": "alpha", "stock_code": "600036"},
         {"id": 2, "run_id": "opening-run", "strategy": "dragon_board", "stock_code": "000001"},
     ]
@@ -202,7 +228,7 @@ def test_daily_net_ranking_excludes_partial_batches_and_penalizes_volatility():
     runs = [{"run_id": str(i), "selection_date": date(2026, 8, i)} for i in range(6, 0, -1)]
     db.list_strategy_evaluation_runs = lambda limit: runs
     picks = []
-    db.list_strategy_evaluation_picks = lambda: picks
+    db.list_strategy_evaluation_picks = lambda **filters: picks
     for strategy, returns in [("steady", [0.1] * 5), ("variable", [-6, 7, -6, 7, 0])]:
         for i, value in enumerate(returns, start=1):
             pick = {"id": len(picks), "strategy": strategy, "run_id": str(i)}
@@ -226,7 +252,7 @@ def test_factor_comparison_uses_only_matured_observations_and_same_version():
     db = _Db()
     runs, picks = [], []
     db.list_strategy_evaluation_runs = lambda limit: runs[::-1]
-    db.list_strategy_evaluation_picks = lambda: picks
+    db.list_strategy_evaluation_picks = lambda **filters: picks
     for i in range(13):
         day = date(2026, 8, i + 1)
         runs.append({"run_id": str(i), "selection_date": day})
@@ -253,3 +279,67 @@ def test_factor_comparison_uses_only_matured_observations_and_same_version():
     for pick in picks[-6:]:
         pick["strategy_version"] = "2"
     assert service.get_leaderboard("1d")["items"][0]["factor_comparison"]["comparison_days"] == 0
+
+
+def test_missing_intermediate_low_must_not_publish_a_drawdown():
+    db = _Db()
+    days = StrategyOutcomeService._trade_days(date(2026, 8, 19), 4)
+
+    def bars(code, start, end, *, is_index):
+        return pd.DataFrame([dict(date=d, open=10, low=9, close=11) for d in days if is_index or d != days[2]])
+
+    service = StrategyOutcomeService(db_manager=db, bar_provider=bars)
+    assert service.run_due(days[-1], horizons=[1, 3]) == {"evaluated": 1, "pending": 1, "unable": 0}
+    assert db.outcomes[1, "3d"]["reason_code"] == "incomplete_bars"
+
+
+def test_fund_and_index_returns_survive_primary_outage(monkeypatch):
+    from src.services.screening import daily
+
+    db = _Db()
+    db.list_strategy_evaluation_picks = lambda **kwargs: [
+        {"id": 1, "run_id": "r1", "strategy": "etf_rotation", "stock_code": "510300"}
+    ]
+    days = StrategyOutcomeService._trade_days(date(2026, 8, 19), 2)
+    seen = []
+
+    def fetch(code, *, lookback_days, is_index):
+        seen.append((code, is_index))
+        return pd.DataFrame([dict(date=str(d), open=100, low=95, close=101 if is_index else 103, volume=1)
+                             for d in days])
+
+    monkeypatch.setattr(StrategyOutcomeService, "_tushare_bars", staticmethod(lambda *a, **kw: pd.DataFrame()))
+    monkeypatch.setattr(daily, "_fetch_daily_sina", fetch)
+    assert StrategyOutcomeService(db_manager=db).run_due(days[-1], horizons=[1])["evaluated"] == 1
+    assert db.outcomes[1, "1d"]["excess_return_pct"] == 2
+    assert seen == [("000300", True), ("510300", False)]
+
+
+def test_tushare_funds_use_fund_daily(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    day = date(2026, 8, 19)
+    def fund_daily(**kwargs):
+        assert kwargs["ts_code"] == "510300.SH"
+        return pd.DataFrame([{"trade_date": "20260819", "open": 4.5}])
+
+    monkeypatch.setattr("src.config.setup_env", lambda: None)
+    monkeypatch.setenv("TUSHARE_TOKEN", "test")
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda _: SimpleNamespace(fund_daily=fund_daily)))
+    assert StrategyOutcomeService._tushare_bars("510300", day, day).date.tolist() == [day]
+
+
+def test_simulated_cash_is_reserved_until_close_and_accounts_are_independent():
+    from src.services.strategy_outcome_service import simulate_account
+
+    def batch(day, entry, close):
+        return date(2026, 12, day), [({}, {"entry_open": entry, "target_close": close,
+                                           "target_trade_date": date(2026, 12, day + 1)})]
+
+    days = [batch(7, 49, 50), batch(8, 49, 45), batch(9, 51, 60)]
+    account = simulate_account(days, 10000, 1, 20)
+    assert account["filled"] == 2 and account["skipped"] == 1
+    assert account["ending_equity"] == 9680.7
+    assert account["max_drawdown_pct"] > 4
+    assert simulate_account([batch(7, 50, 50)], 10000, 1, 0)["ending_equity"] == 10000

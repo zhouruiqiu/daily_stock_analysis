@@ -9,7 +9,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import partial
 from typing import Any, NamedTuple, Optional
 
@@ -42,6 +42,7 @@ class _MarketQuote(NamedTuple):
     amount_yuan: float
     limit_up: bool = False
     limit_down: bool = False
+    fields: tuple[str, ...] = ()
 
 
 class TencentFetcher(BaseFetcher):
@@ -133,10 +134,34 @@ class TencentFetcher(BaseFetcher):
         if now.weekday() >= 5:
             return None
         trade_date = now.strftime("%Y%m%d")
+        quotes, expected = self._market_quotes(trade_date, require_close=require_close)
+        if not quotes:
+            return None
+        priced = [quote for quote in quotes.values() if quote.change is not None]
+        # The existing turnover field represents the Shanghai and Shenzhen markets.
+        amount = math.fsum(quote.amount_yuan for symbol, quote in quotes.items() if not symbol.startswith("bj"))
+        if amount <= 0:
+            return None
+        return {
+            "up_count": sum(quote.change == 1 for quote in priced),
+            "down_count": sum(quote.change == -1 for quote in priced),
+            "flat_count": sum(quote.change == 0 for quote in priced),
+            "limit_up_count": sum(quote.limit_up for quote in priced),
+            "limit_down_count": sum(quote.limit_down for quote in priced),
+            "total_amount": amount / 1e8,
+            "coverage": {
+                "received": len(quotes),
+                "expected": expected,
+                "trade_date": now.date().isoformat(),
+                **({"closing_quotes_verified": True} if require_close else {}),
+            },
+        }
+
+    def _market_quotes(self, trade_date: str, *, require_close: bool) -> tuple[dict[str, _MarketQuote], int]:
         symbols = tuple(_to_tencent_symbol(code) for code in get_active_a_share_stock_codes())
         if {symbol[:2] for symbol in symbols} != {"sh", "sz", "bj"}:
             logger.info("Tencent market stats skipped: mainland equity roster is unavailable")
-            return None
+            return {}, len(symbols)
 
         batch_count = math.ceil(len(symbols) / _QUOTE_BATCH_SIZE)
         # Spread each exchange across batches so a lost batch does not erase a board.
@@ -152,32 +177,37 @@ class TencentFetcher(BaseFetcher):
             for batch in pool.map(fetch_batch, batches):
                 quotes.update(batch)
 
-        priced = [quote for quote in quotes.values() if quote.change is not None]
-        if len(quotes) < len(symbols) * _MIN_QUOTE_COVERAGE or not priced:
+        if len(quotes) < len(symbols) * _MIN_QUOTE_COVERAGE or not any(q.change is not None for q in quotes.values()):
             logger.info(
                 "Tencent market stats skipped: received=%s expected=%s priced=%s session=%s",
-                len(quotes), len(symbols), len(priced), trade_date,
+                len(quotes), len(symbols), sum(q.change is not None for q in quotes.values()), trade_date,
             )
-            return None
+            return {}, len(symbols)
 
-        # The existing turnover field represents the Shanghai and Shenzhen markets.
-        amount = math.fsum(quote.amount_yuan for symbol, quote in quotes.items() if not symbol.startswith("bj"))
-        if amount <= 0:
-            return None
-        return {
-            "up_count": sum(quote.change == 1 for quote in priced),
-            "down_count": sum(quote.change == -1 for quote in priced),
-            "flat_count": sum(quote.change == 0 for quote in priced),
-            "limit_up_count": sum(quote.limit_up for quote in priced),
-            "limit_down_count": sum(quote.limit_down for quote in priced),
-            "total_amount": amount / 1e8,
-            "coverage": {
-                "received": len(quotes),
-                "expected": len(symbols),
-                "trade_date": now.date().isoformat(),
-                **({"closing_quotes_verified": True} if require_close else {}),
-            },
-        }
+        return quotes, len(symbols)
+
+    def screening_close(self, session: date) -> pd.DataFrame:
+        """Only use verified closing quotes from the requested exchange session."""
+        quotes, _ = self._market_quotes(session.strftime("%Y%m%d"), require_close=True)
+        rows = []
+        for quote in quotes.values():
+            f = quote.fields
+            if len(f) < 50 or quote.amount_yuan <= 0:
+                continue
+            rows.append({
+                "code": f[2], "name": f[1], "price": float(f[3]),
+                "change_pct": (float(f[3]) / float(f[4]) - 1) * 100,
+                "amount": quote.amount_yuan, "turnover_rate": f[38], "pe_ratio": f[39],
+                "circ_mv": f[44], "total_mv": f[45], "pb_ratio": f[46], "volume_ratio": f[49],
+            })
+        if not rows:
+            raise RuntimeError("No verified close for requested trading session")
+        frame = pd.DataFrame(rows)
+        for column in ("turnover_rate", "pe_ratio", "circ_mv", "total_mv", "pb_ratio", "volume_ratio"):
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        frame[["circ_mv", "total_mv"]] *= 1e8
+        frame.attrs.update(snapshot_source="tencent", snapshot_mode="eod", bar_date=session.isoformat())
+        return frame
 
     def _fetch_market_stats_batch(
         self, symbols: tuple[str, ...], *, trade_date: str, require_close: bool, deadline: float,
@@ -289,6 +319,7 @@ def _parse_market_quote(
         amount,
         limit_up=change > 0 and price == _quote_number(fields[47]),
         limit_down=change < 0 and price == _quote_number(fields[48]),
+        fields=tuple(fields),
     )
 
 

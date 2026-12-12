@@ -33,9 +33,9 @@ _SLOT_LABELS: Dict[str, str] = {
 _FALLBACK_SLOT_LABEL = "📬 通知简报"
 
 _EVENT_TYPE_ORDER: List[str] = [
+    "portfolio_watch",
     "market_state",
     "strategy_evaluation",
-    "portfolio_watch",
     "dynamic_screening",
     "general",
 ]
@@ -78,10 +78,10 @@ def classify_urgency(
 def infer_event_type(content: str) -> str:
     """从内容推断事件类型（用于简报内分组标题）。"""
     text = content or ""
+    if any(label in text for label in ("盘前评测", "策略周榜", "全策略", "策略检查")):
+        return "strategy_evaluation"
     if "盯盘" in text or "交易计划" in text:
         return "portfolio_watch"
-    if "盘前评测" in text or "策略周榜" in text or "全策略" in text:
-        return "strategy_evaluation"
     if "选股" in text or "题材" in text:
         return "dynamic_screening"
     if "A股短线趋势" in text or "大盘" in text:
@@ -169,12 +169,7 @@ class NotificationDigestService:
         now: Optional[datetime] = None,
         sender: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """把所有未发送事件合并成一份简报并立即发送。
-
-        sender 需要提供 send_with_results(content, route_type=...) 接口
-        （NotificationService 本身）。为避免递归聚合，digest 服务持有
-        _digest_flush_in_progress 标记，发送入口据此放行。
-        """
+        """分批发送待发事件，按批次记录投递结果。简报使用 critical 级别跳过聚合。"""
         from src.storage import NotificationDigestEvent
 
         flushed_at = now or datetime.now()
@@ -189,6 +184,7 @@ class NotificationDigestService:
             events = [
                 {
                     "id": row.id,
+                    "dedup_key": row.dedup_key,
                     "event_type": row.event_type,
                     "title": row.title,
                     "content": row.content,
@@ -196,69 +192,82 @@ class NotificationDigestService:
                 }
                 for row in rows
             ]
-            event_ids = [event["id"] for event in events]
 
         stats: Dict[str, Any] = {
             "slot": slot,
-            "event_count": len(event_ids),
+            "event_count": len(events),
             "sent": False,
             "truncated": 0,
+            "sent_count": 0,
+            "pending": len(events),
         }
         if not events:
             return stats
 
-        visible, truncated = events[: self.max_events], max(0, len(events) - self.max_events)
-        stats["truncated"] = truncated
-        content = self._format_digest(visible, truncated, slot, flushed_at)
-
+        events.sort(key=lambda e: e["event_type"] not in {"portfolio_watch", "market_state"})
         if sender is None:
             from src.notification import NotificationService
 
             sender = NotificationService()
 
-        try:
-            result = sender.send_with_results(
-                content,
-                route_type="alert",
-                severity="critical",  # 简报本体直接送达，绕过聚合
-            )
-            sent_ok = bool(getattr(result, "success", False))
-        except Exception as exc:  # noqa: BLE001 - 发送失败保留事件，下个时点重试
-            logger.warning("[NotificationDigest] Digest delivery failed, keeping events for retry: %s", exc)
-            sent_ok = False
+        for start in range(0, len(events), self.max_events):
+            batch = events[start:start + self.max_events]
+            remaining = len(events) - start - len(batch)
+            content = self._format_digest(batch, remaining, slot, flushed_at)
+            try:
+                result = sender.send_with_results(content, route_type="alert", severity="critical")
+                sent_ok = bool(getattr(result, "success", False))
+            except Exception as exc:
+                logger.warning("Digest delivery failed, retaining pending events: %s", type(exc).__name__)
+                sent_ok = False
+            self._record_delivery(batch, slot, flushed_at, sent_ok)
+            if not sent_ok:
+                break
+            stats["sent_count"] += len(batch)
 
-        stats["sent"] = sent_ok
-        if sent_ok:
-            self._mark_sent(event_ids, slot, flushed_at)
+        stats["sent"] = stats["sent_count"] == len(events)
+        stats["pending"] = len(events) - stats["sent_count"]
         return stats
 
-    # ---- 内部 ----
+    def _record_delivery(self, batch: list, slot: str, sent_at: datetime, success: bool) -> None:
+        """Only acknowledge events actually included in an accepted message."""
+        import json
+        from src.storage import NotificationDigestEvent, StrategyDailyReview, StrategyEvaluationRun
 
-    def _mark_sent(self, event_ids: List[int], slot: str, sent_at: datetime) -> None:
-        from src.storage import NotificationDigestEvent
-
-        if not event_ids:
-            return
         with self.db.session_scope() as session:
-            (
-                session.query(NotificationDigestEvent)
-                .filter(
-                    NotificationDigestEvent.id.in_(event_ids),
+            if success:
+                session.query(NotificationDigestEvent).filter(
+                    NotificationDigestEvent.id.in_([e["id"] for e in batch]),
                     NotificationDigestEvent.sent_at.is_(None),
-                )
-                .update(
-                    {
-                        NotificationDigestEvent.sent_at: sent_at.replace(tzinfo=None),
-                        NotificationDigestEvent.digest_slot: slot,
-                    },
-                    synchronize_session=False,
-                )
-            )
+                ).update({
+                    NotificationDigestEvent.sent_at: sent_at.replace(tzinfo=None),
+                    NotificationDigestEvent.digest_slot: slot,
+                }, synchronize_session=False)
+            keys = [e["dedup_key"] for e in batch if e["dedup_key"].startswith("strategy-eval-")]
+            from datetime import date
+
+            for event in batch:
+                key = event["dedup_key"]
+                if key.startswith("daily-review-"):
+                    try:
+                        day = date.fromisoformat(key.removeprefix("daily-review-"))
+                    except ValueError:
+                        continue
+                    review = session.get(StrategyDailyReview, day)
+                    if review:
+                        data = json.loads(review.report)
+                        data["notification"] = "sent" if success else "failed"
+                        review.report = json.dumps(data, ensure_ascii=False)
+            if keys:
+                for run in session.query(StrategyEvaluationRun).filter(StrategyEvaluationRun.run_id.in_(keys)):
+                    summary = json.loads(run.summary_json)
+                    summary["notification"] = {"status": "sent" if success else "failed", "slot": slot}
+                    run.summary_json = json.dumps(summary, ensure_ascii=False)
 
     def _format_digest(
         self,
         events: List[Any],
-        truncated: int,
+        remaining: int,
         slot: str,
         flushed_at: datetime,
     ) -> str:
@@ -290,11 +299,11 @@ class NotificationDigestService:
                 body = (event.get("content") or "").strip()
                 from src.services.notification_privacy import contains_portfolio_details
 
-                if event_type == "portfolio_watch" and contains_portfolio_details(body):
+                if contains_portfolio_details(body) and (event_type == "portfolio_watch" or "持仓" in body):
                     # Old persisted events must not leak details after upgrading the renderer.
                     body = "历史账户明细已隐藏，请登录 Web 查看最新计划。"
                 lines.append(f"· {time_tag} {body}")
                 lines.append("")
-        if truncated:
-            lines.append(f"… 另有 {truncated} 条较早事件未展示")
+        if remaining:
+            lines.append(f"… 另有 {remaining} 条将分批发送")
         return "\n".join(lines).rstrip()

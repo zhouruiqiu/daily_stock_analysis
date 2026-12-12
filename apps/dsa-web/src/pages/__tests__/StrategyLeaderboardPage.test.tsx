@@ -20,10 +20,10 @@ beforeEach(() => {
 it('loads separate cohort boards and switches to opening board', async () => {
   render(<StrategyLeaderboardPage />);
 
-  await waitFor(() => expect(leaderboard).toHaveBeenCalledWith('5d', 'preopen_previous_close'));
+  await waitFor(() => expect(leaderboard).toHaveBeenCalledWith('5d', 'preopen_previous_close', 20));
   fireEvent.click(screen.getByRole('button', { name: '开盘策略榜' }));
 
-  await waitFor(() => expect(leaderboard).toHaveBeenLastCalledWith('5d', 'opening_0945'));
+  await waitFor(() => expect(leaderboard).toHaveBeenLastCalledWith('5d', 'opening_0945', 20));
   expect(screen.getByText(/09:45/)).toBeInTheDocument();
 });
 
@@ -40,4 +40,27 @@ it('shows simulated costs, missing observations and the held-out comparison', as
   expect(screen.getByText(/0.41 个百分点/)).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'T+5' }));
   expect(screen.getByText(/最近 3 个完整日均跑输/)).toBeInTheDocument();
+});
+
+
+it('uses enabled horizons and presents the cash replay separately', async () => {
+  status.mockResolvedValue({ enabled: true, horizons: [1, 3], review: {
+    day: '2026-12-14', status: 'completed', pendingMessages: 0,
+    week: { start: '2026-12-07', end: '2026-12-11', batches: 15, completed: 82, failed: 3 },
+  } });
+  leaderboard.mockResolvedValue({ capital: 100000, upcomingBatches: 3, items: [{
+    strategy: 'alpha', completeDays: 5, sampleStatus: 'ranked', lateDays: 1,
+    simulation: { rank: 1, endingEquity: 101000, returnPct: 1, maxDrawdownPct: 2, filled: 7, skipped: 2 },
+  }] });
+  render(<StrategyLeaderboardPage />);
+  expect(await screen.findByText(/1 批开盘后完成/)).toBeInTheDocument();
+  expect(screen.getByText(/另有 3 批未到期/)).toBeInTheDocument();
+  expect(screen.getByText(/周复盘 2026-12-07 至 2026-12-11/)).toBeInTheDocument();
+  expect(leaderboard).toHaveBeenCalledWith('3d', 'preopen_previous_close', 20);
+  expect(screen.queryByRole('button', { name: 'T+5' })).toBeNull();
+  fireEvent.change(screen.getByLabelText('观察窗口'), { target: { value: '60' } });
+  await waitFor(() => expect(leaderboard).toHaveBeenLastCalledWith('3d', 'preopen_previous_close', 60));
+  fireEvent.click(screen.getByRole('button', { name: '模拟资金榜' }));
+  expect(await screen.findByText('101,000.00')).toBeInTheDocument();
+  expect(screen.getByText('7 / 2')).toBeInTheDocument();
 });

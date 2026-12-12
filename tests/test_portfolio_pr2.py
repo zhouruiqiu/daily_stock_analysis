@@ -434,6 +434,15 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertGreaterEqual(report["stop_loss"]["triggered_count"], 1)
         self.assertAlmostEqual(report["thresholds"]["drawdown_alert_pct"], 10.0, places=6)
 
+        # Yesterday's loss and a holding with no price must not generate fresh stop alerts.
+        self.service.record_trade(
+            account_id=aid, symbol="600036", trade_date=date(2026, 1, 3),
+            side="buy", quantity=100, price=20, market="cn", currency="CNY",
+        )
+        stale = self.risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
+        self.assertFalse(stale["stop_loss"]["near_alert"])
+        self.assertEqual(stale["drawdown"]["series_points"], report["drawdown"]["series_points"])
+
     def test_risk_drawdown_backfills_snapshot_window_on_first_call(self) -> None:
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
         aid = account["id"]
@@ -1223,7 +1232,7 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.assertFalse(eval_result["triggered"])
         self.assertEqual(eval_result["observed_value"], 0.0)
 
-        # Verify real equity drop on Day 2 (100 -> 80 USD) is still detected accurately (20% drawdown).
+        # A withdrawal and subsequent deposit are not an investment loss.
         self.service.record_cash_ledger(
             account_id=aid,
             event_date=date(2026, 1, 2),
@@ -1241,8 +1250,8 @@ class PortfolioPr2TestCase(unittest.TestCase):
         self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 2), cost_method="fifo")
         self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
         real_drop_report = risk_service.get_risk_report(account_id=aid, as_of=date(2026, 1, 3), cost_method="fifo")
-        self.assertAlmostEqual(real_drop_report["drawdown"]["max_drawdown_pct"], 20.0, places=4)
-        self.assertTrue(real_drop_report["drawdown"]["alert"])
+        self.assertAlmostEqual(real_drop_report["drawdown"]["max_drawdown_pct"], 0.0, places=4)
+        self.assertFalse(real_drop_report["drawdown"]["alert"])
 
     def test_legacy_kr_cny_holding_can_sell_via_api_omitting_currency(self) -> None:
         create_resp = self.client.post(

@@ -1819,7 +1819,13 @@ def _call_screening_screen(
             candidate_context_cache=candidate_context_cache,
         )
 
-        daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
+        from src.services.screening.strategy import load_all_strategies
+
+        # Use the same cached daily universe as the scheduled batch for rule-based selections.
+        selected = load_all_strategies(pipeline_config.strategies_dir).get(strategy)
+        daily_history_fetcher = (
+            None if selected and selected.screening.selection_rule else _build_screening_dsa_daily_history_fetcher()
+        )
         with _screening_litellm_headers(config):
             return run_screening_pipeline(
                 strategy,

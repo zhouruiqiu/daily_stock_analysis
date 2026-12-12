@@ -362,10 +362,33 @@ class NotificationDigestEvent(Base):
     )
 
 
+class PortfolioRiskBaseline(Base):
+    """Source-of-funds and period references at the last reliable valuation."""
+
+    __tablename__ = "portfolio_risk_baselines"
+    account_id = Column(Integer, primary_key=True)
+    day = Column(Date, nullable=False)
+    equity = Column(Float, nullable=False)
+    net_cash = Column(Float, nullable=False)
+    day_open = Column(Float, nullable=False)
+    week_peak = Column(Float, nullable=False)
+    day_halted = Column(Boolean, nullable=False, default=False)
+    week_reduced = Column(Boolean, nullable=False, default=False)
+
+
+class IntradayMarketState(Base):
+    """Latest published trend, shared between the monitoring and Web processes."""
+
+    __tablename__ = "intraday_market_states"
+    market = Column(String(8), primary_key=True)
+    sampled_at = Column(DateTime, nullable=False)
+    state = Column(String(24), nullable=False)
+
+
 class PortfolioRiskState(Base):
     """组合风险状态机的持久化高点与状态（交易计划 Task 7）。
 
-    峰值净值只增不减（高水位线），服务重启不重置；
+    峰值随外部资金流同比例调整，服务重启不重置；
     回撤状态由净值相对峰值计算，锁定后需净值恢复或用户显式解除。
     """
 
@@ -379,6 +402,16 @@ class PortfolioRiskState(Base):
     locked_at = Column(DateTime)
     updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now, nullable=False)
     created_at = Column(DateTime, default=utc_naive_now, nullable=False)
+
+
+class StrategyDailyReview(Base):
+    """One recoverable post-close assessment per Shanghai trading day."""
+
+    __tablename__ = "strategy_daily_reviews"
+    day = Column(Date, primary_key=True)
+    status = Column(String(16), nullable=False)
+    report = Column(Text, nullable=False, default="{}")
+    updated_at = Column(DateTime, nullable=False, default=utc_naive_now, onupdate=utc_naive_now)
 
 
 class StrategyEvaluationRun(Base):
@@ -3128,9 +3161,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         return self._run_write_transaction(f"replace_strategy_evaluation_picks[{run_id}:{normalized_strategy}]", _write)
 
-    def list_strategy_evaluation_picks(self, *, run_id: Optional[str] = None, strategy: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_strategy_evaluation_picks(self, *, run_id: Optional[str] = None, strategy: Optional[str] = None,
+                                       run_ids: Optional[set[str]] = None) -> List[Dict[str, Any]]:
         with self.get_session() as session:
             statement = select(StrategyEvaluationPick)
+            if run_ids is not None:
+                statement = statement.where(StrategyEvaluationPick.run_id.in_(run_ids))
             if run_id:
                 statement = statement.where(StrategyEvaluationPick.run_id == run_id)
             if strategy:
@@ -3194,9 +3230,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         return self._run_write_transaction(f"upsert_strategy_evaluation_outcome[{pick_id}:{horizon}]", _write)
 
-    def list_strategy_evaluation_outcomes(self, *, status: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_strategy_evaluation_outcomes(self, *, status: Optional[str] = None,
+                                          run_ids: Optional[set[str]] = None, horizon: Optional[str] = None,
+                                          version: Optional[str] = None) -> List[Dict[str, Any]]:
         with self.get_session() as session:
             statement = select(StrategyEvaluationOutcome)
+            if run_ids is not None:
+                statement = statement.join(StrategyEvaluationPick).where(StrategyEvaluationPick.run_id.in_(run_ids))
+            if horizon:
+                statement = statement.where(StrategyEvaluationOutcome.horizon == horizon)
+            if version:
+                statement = statement.where(StrategyEvaluationOutcome.engine_version == version)
             if status:
                 statement = statement.where(StrategyEvaluationOutcome.status == status)
             rows = session.execute(statement.order_by(StrategyEvaluationOutcome.id)).scalars().all()

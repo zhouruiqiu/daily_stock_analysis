@@ -45,6 +45,19 @@ PORTFOLIO_FX_REFRESH_DISABLED_REASON = "portfolio_fx_update_disabled"
 PORTFOLIO_REALTIME_QUOTE_MAX_WORKERS = 4
 
 
+def stale_portfolio_quote(quote: Any, symbol: str) -> bool:
+    """Honor provider freshness flags and date-only quotes in the instrument's timezone."""
+    if any(getattr(quote, flag, None) is True for flag in ("is_stale", "price_stale", "quote_stale")):
+        return True
+    quoted = getattr(quote, "quote_date", None)
+    if isinstance(quoted, (str, date)) and quoted:
+        from src.core.trading_calendar import get_market_for_stock, get_market_now
+
+        market = get_market_for_stock(symbol)
+        return str(quoted)[:10] != get_market_now(market).date().isoformat()
+    return False
+
+
 def _portfolio_limitations_for_market(market: str) -> List[str]:
     """Return explicit snapshot limitations for markets with partial valuation semantics."""
 
@@ -619,6 +632,19 @@ class PortfolioService:
     # ------------------------------------------------------------------
     # Snapshot replay
     # ------------------------------------------------------------------
+    def external_cash_flows(self, account_id: int, as_of: date, currency: str) -> Dict[date, float]:
+        """Ledger transfers in the reference currency at the event date, excluding trades and income."""
+        flows = defaultdict(float)
+        for event in self.repo.list_cash_ledger(account_id, as_of=as_of):
+            amount, _, method = self.convert_amount(
+                amount=event.amount, from_currency=event.currency, to_currency=currency,
+                as_of_date=event.event_date,
+            )
+            if method == "fallback_1_to_1":
+                raise ValueError("Missing FX rate for external transfer")
+            flows[event.event_date] += amount if event.direction == "in" else -amount
+        return dict(flows)
+
     def get_portfolio_snapshot(
         self,
         *,
@@ -1493,13 +1519,23 @@ class PortfolioService:
         unique_symbols = sorted({s for s in symbols if s})
         if not unique_symbols:
             return {}
-        try:
-            from data_provider.base import DataFetcherManager
+        from src.data.stock_index_loader import get_index_stock_name
+        from src.data.stock_mapping import lookup_static_stock_name
 
-            return DataFetcherManager().batch_get_stock_names(unique_symbols)
-        except Exception as exc:
-            logger.warning("Failed to prefetch portfolio position names: %s", exc)
-            return {}
+        names = {}
+        for symbol in unique_symbols:
+            name = lookup_static_stock_name(symbol) or get_index_stock_name(symbol)
+            if name:
+                names[symbol] = name
+        missing = [symbol for symbol in unique_symbols if symbol not in names]
+        if missing:
+            try:
+                from data_provider.base import DataFetcherManager
+
+                names.update(DataFetcherManager().batch_get_stock_names(missing))
+            except Exception as exc:
+                logger.warning("Failed to prefetch portfolio position names: %s", type(exc).__name__)
+        return names
 
     @staticmethod
     def _fetch_realtime_position_price(symbol: str) -> Tuple[Optional[float], Optional[str]]:
@@ -1512,7 +1548,7 @@ class PortfolioService:
             logger.warning("Failed to fetch realtime portfolio price for %s: %s", symbol, exc)
             return None, None
 
-        if quote is None:
+        if quote is None or stale_portfolio_quote(quote, symbol):
             return None, None
 
         price = getattr(quote, "price", None)
@@ -1521,7 +1557,7 @@ class PortfolioService:
         except (TypeError, ValueError):
             return None, None
 
-        if numeric_price <= 0:
+        if not math.isfinite(numeric_price) or numeric_price <= 0:
             return None, None
 
         source = getattr(quote, "source", None)

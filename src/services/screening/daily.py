@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -91,6 +91,8 @@ def enrich_daily_features(
     cache_ttl_seconds: float | None = None,
     max_workers: int | None = None,
     history_fetcher: Callable[..., pd.DataFrame] | None = None,
+    sessions: pd.DatetimeIndex | None = None,
+    as_of: date | None = None,
 ) -> pd.DataFrame:
     """Attach daily technical features to the first ``max_rows`` candidates.
 
@@ -130,10 +132,29 @@ def enrich_daily_features(
                 cache_dir=cache_dir,
                 cache_ttl_seconds=cache_ttl_seconds,
             )
-            if daily_history_is_stale(hist, code=code):
+            if sessions is not None:
+                hist = aligned_history(hist, sessions)
+            elif as_of is not None:
+                hist = hist.rename(columns={"日期": "date", "trade_date": "date"})
+                days = pd.to_datetime(hist["date"].astype(str), errors="coerce").dt.date
+                if not days.eq(as_of).any():
+                    raise ValueError("Missing daily bar for the previous trading session")
+                hist = hist[days <= as_of].copy()
+            elif daily_history_is_stale(hist, code=code):
                 hist = hist.copy()
                 hist.attrs["daily_stale"] = True
             features = compute_daily_features(hist)
+            if sessions is not None:
+                from src.quant_factors import vcp_contraction_ratio
+
+                close = hist["close"]
+                features.update(
+                    return_20d=(float(close.iloc[-1] / close.iloc[-21]) - 1) * 100,
+                    close_0=float(close.iloc[-1]),
+                    contraction=vcp_contraction_ratio(
+                        close.to_numpy(), hist["high"].to_numpy(), hist["low"].to_numpy(),
+                    ),
+                )
             features["daily_source"] = str(hist.attrs.get("daily_source", ""))
             metadata = {
                 "daily_source": features["daily_source"],
@@ -189,6 +210,23 @@ def enrich_daily_features(
     result.attrs["daily_source_order_notes"] = daily_source_order_notes
     result.attrs["daily_source_health"] = daily_source_health
     return result
+
+
+def aligned_history(hist: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.DataFrame:
+    """Require a complete window ending on the signal date, without future/partial bars."""
+    frame = hist.rename(columns={"日期": "date", "trade_date": "date", "开盘": "open", "收盘": "close",
+                                 "最高": "high", "最低": "low", "成交量": "volume", "vol": "volume"})
+    if hist.attrs.get("daily_invalid_session"):
+        raise ValueError("Invalid daily session")
+    dates = pd.to_datetime(frame["date"].astype(str), errors="coerce").dt.tz_localize(None).dt.normalize()
+    fields = ["open", "close", "high", "low", "volume"]
+    window = frame.set_index(dates).reindex(sessions)[fields].apply(pd.to_numeric, errors="coerce")
+    if (not window.gt(0).all().all() or not window.lt(float("inf")).all().all()
+            or (window.low > window[["open", "close"]].min(axis=1)).any()
+            or (window.high < window[["open", "close"]].max(axis=1)).any()):
+        raise ValueError("Missing or invalid session in daily price window")
+    window.attrs.update(hist.attrs)
+    return window.rename_axis("date").reset_index()
 
 
 def fetch_daily_history(
@@ -792,7 +830,7 @@ def _fetch_daily_tencent(code: str, *, lookback_days: int) -> pd.DataFrame:
     return df.tail(count).copy()
 
 
-def _fetch_daily_sina(code: str, *, lookback_days: int) -> pd.DataFrame:
+def _fetch_daily_sina(code: str, *, lookback_days: int, is_index: bool = False) -> pd.DataFrame:
     """Fetch unadjusted daily history from Sina's direct K-line API.
 
     Sina provides a lightweight non-Eastmoney HTTP fallback for A-share daily
@@ -801,6 +839,12 @@ def _fetch_daily_sina(code: str, *, lookback_days: int) -> pd.DataFrame:
     sources that are more prone to dependency/API drift.
     """
     symbol = _to_tencent_code(code)
+    if is_index:
+        from data_provider.tencent_fetcher import _to_tencent_symbol
+
+        symbol = _to_tencent_symbol(code if not code.isdigit() or code.startswith("399") else f"sh{code}")
+        if not symbol:
+            raise ValueError("Unsupported index code")
     count = max(int(lookback_days), 30)
     response = requests.get(
         "https://quotes.sina.cn/cn/api/openapi.php/CN_MarketDataService.getKLineData",
@@ -1253,7 +1297,7 @@ def _compute_shape_features(
         if last_ma20 is not None and last_ma20 > 0
         else None
     )
-    volatility_20d_pct = _volatility_20d_pct(recent["close"])
+    volatility_20d_pct = _volatility_20d_pct(df["close"].tail(21))
     max_drawdown_20d_pct = _max_drawdown_pct(recent["close"])
     atr_20_pct = _atr_20_pct(df)
 

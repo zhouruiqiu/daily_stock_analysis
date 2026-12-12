@@ -381,6 +381,14 @@ export interface PortfolioTradingPlanResponse {
   drawdownPct: number;
   riskState: string;
   newPositionsAllowed: boolean;
+  valuationValid?: boolean;
+  marketState?: string;
+  dailyHalted?: boolean;
+  weeklyReduced?: boolean;
+  weeklyReview?: {
+    start: string; end: string; riskState?: string;
+    netTrades: Array<{ symbol: string; change: number }>;
+  } | null;
   portfolioBlockingReasons: string[];
   limitations: string[];
   items: TradingPlanItem[];

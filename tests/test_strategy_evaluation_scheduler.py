@@ -133,3 +133,76 @@ def test_daily_notification_exception_is_recorded_as_failed_batch_status():
     scheduler.tick(datetime(2026, 8, 19, 9, 25))
 
     assert daily.notifications == [(False, "wechat unavailable")]
+
+
+def test_configured_time_keeps_opening_slot_and_weekly_summary_uses_enabled_horizon():
+    from datetime import timezone
+
+    daily, outcome, notifier = _Daily(), _Outcome(), _Notifier()
+    scheduler = StrategyEvaluationScheduler(
+        config_provider=lambda: SimpleNamespace(
+            strategy_evaluation_enabled=True, strategy_evaluation_time="09:45",
+            strategy_evaluation_horizons=[1, 3], strategy_evaluation_daily_notify=False,
+        ),
+        daily_service=daily, outcome_service=outcome, notifier=notifier,
+        trading_day_provider=lambda day: day.weekday() < 5, task_launcher=lambda task: task(),
+    )
+    scheduler.tick(datetime(2026, 8, 21, 1, 45, tzinfo=timezone.utc))
+    scheduler.tick(datetime(2026, 8, 21, 9, 45))
+    assert [item[1] for item in daily.calls] == ["preopen_previous_close", "opening_0945"]
+    scheduler.tick(datetime(2026, 8, 21, 15, 10))
+    assert [args[0] for args, _ in outcome.board_calls] == ["3d"] * 3
+
+
+def test_next_auction_uses_only_the_requested_verified_close(tmp_path, monkeypatch):
+    from datetime import date
+    import pandas as pd
+    import pytest
+    from src.services.screening import snapshot
+    from src.services.screening.selection import closing_snapshot
+    from src.services.strategy_evaluation_service import StrategyEvaluationService
+
+    day = date(2026, 12, 11)
+    monkeypatch.setenv("SCREENING_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(snapshot, "_SOURCE_HEALTH", {})
+    calls = []
+
+    def quotes(self, session):
+        calls.append(session)
+        if len(calls) > 1:
+            raise RuntimeError("quotes have rolled over")
+        frame = pd.DataFrame([dict(code="000001", name="平安银行", price=10, amount=1e9)])
+        frame.attrs.update(snapshot_source="tencent", snapshot_mode="eod", bar_date=session.isoformat())
+        return frame
+
+    monkeypatch.setattr("data_provider.tencent_fetcher.TencentFetcher.screening_close", quotes)
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    monkeypatch.delenv("TUSHARE_API_TOKEN", raising=False)
+    outcome = _Outcome()
+    scheduler = StrategyEvaluationScheduler(
+        config_provider=lambda: SimpleNamespace(strategy_evaluation_enabled=True, strategy_evaluation_weekly_notify=False),
+        daily_service=StrategyEvaluationService(db_manager=object()), outcome_service=outcome,
+        trading_day_provider=lambda day: True, task_launcher=lambda task: task(),
+    )
+    scheduler.tick(datetime(2026, 12, 11, 15, 10))
+    assert outcome.calls == [day]
+    assert closing_snapshot(day, ["price"]).code.tolist() == ["000001"]
+    assert calls == [day]
+    with pytest.raises(RuntimeError, match="rolled over"):
+        closing_snapshot(date(2026, 12, 10), ["price"])
+    scheduler.tick(datetime(2026, 12, 14, 15, 10))
+    assert outcome.calls == [day, date(2026, 12, 14)]
+
+
+def test_missed_preopen_recovers_before_open_but_never_fakes_a_live_price():
+    daily, outcome = _Daily(), _Outcome()
+    scheduler = StrategyEvaluationScheduler(
+        config_provider=lambda: SimpleNamespace(strategy_evaluation_enabled=True,
+            strategy_evaluation_daily_notify=False, strategy_evaluation_weekly_notify=False),
+        daily_service=daily, outcome_service=outcome, trading_day_provider=lambda day: True,
+        task_launcher=lambda task: task(),
+    )
+    for hour, minute in [(9, 24), (9, 26), (9, 27), (9, 46), (10, 1), (15, 11), (15, 12)]:
+        scheduler.tick(datetime(2026, 12, 11, hour, minute))
+    assert daily.calls == [(datetime(2026, 12, 11).date(), "preopen_previous_close")]
+    assert len(outcome.calls) == 1

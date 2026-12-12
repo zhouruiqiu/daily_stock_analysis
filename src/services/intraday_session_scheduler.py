@@ -27,6 +27,7 @@ def intraday_capabilities_enabled(config: Any) -> bool:
         or getattr(config, "intraday_screening_enabled", False)
         or getattr(config, "strategy_evaluation_enabled", False)
         or getattr(config, "notification_digest_enabled", False)
+        or getattr(config, "portfolio_trading_plan_enabled", False)
     )
 
 
@@ -83,7 +84,8 @@ class IntradaySessionCoordinator:
 
     def _ensure_components(self, config: Any) -> None:
         needs_market = bool(
-            getattr(config, "intraday_market_monitor_enabled", False)
+            getattr(config, "portfolio_trading_plan_enabled", False)
+            or getattr(config, "intraday_market_monitor_enabled", False)
             or getattr(config, "intraday_screening_enabled", False)
         )
         if needs_market and self.market_monitor is None:
@@ -142,7 +144,8 @@ class IntradaySessionCoordinator:
 
         market_enabled = bool(getattr(config, "intraday_market_monitor_enabled", False))
         screening_enabled = bool(getattr(config, "intraday_screening_enabled", False))
-        market_due = (market_enabled or screening_enabled) and self._is_interval_slot(
+        plan_enabled = bool(getattr(config, "portfolio_trading_plan_enabled", False))
+        market_due = (market_enabled or screening_enabled or plan_enabled) and self._is_interval_slot(
             current,
             max(1, int(getattr(config, "intraday_market_monitor_interval_minutes", 10) or 10)),
         )
@@ -158,6 +161,10 @@ class IntradaySessionCoordinator:
                     snapshot = self.market_monitor.run_once(current)
                     market_state = getattr(snapshot, "state", market_state)
                     result["executed"].append("market")
+                    from src.services.intraday_market_monitor import MarketTrendSnapshot, publish_trend
+                    if isinstance(snapshot, MarketTrendSnapshot):
+                        from src.storage import DatabaseManager
+                        publish_trend(DatabaseManager(), snapshot)
                 except Exception as exc:  # noqa: BLE001 - one sample must not stop later tasks.
                     logger.exception("[IntradaySession] market sample failed: %s", exc)
 
@@ -213,10 +220,19 @@ class IntradaySessionCoordinator:
                             )
 
                             provider = self.trading_plan_provider
+                            from src.services.intraday_market_monitor import IntradayMarketMonitor, read_trend
+                            if self.market_monitor is None or isinstance(self.market_monitor, IntradayMarketMonitor):
+                                plan_state = read_trend(
+                                    digest.db, getattr(config, "intraday_market_monitor_interval_minutes", 10), current
+                                )
+                            else:
+                                plan_state = MarketTrendState(market_state).value
                             plan = (
                                 provider()
                                 if provider is not None
-                                else PortfolioTradingPlanService(DatabaseManager()).build_plan(now=current)
+                                else PortfolioTradingPlanService(DatabaseManager()).build_plan(
+                                    now=current, market_state=plan_state,
+                                )
                             )
                             digest.record_event(
                                 content=format_trading_plan_digest(plan),
@@ -243,6 +259,7 @@ class IntradaySessionCoordinator:
     @staticmethod
     def _is_interval_slot(current: datetime, interval_minutes: int) -> bool:
         clock = current.time().replace(tzinfo=None)
+        clock = clock.replace(second=0, microsecond=0)
         if time(9, 30) <= clock <= time(11, 30):
             elapsed = (current.hour * 60 + current.minute) - (9 * 60 + 30)
         elif time(13, 30) <= clock <= time(15, 0):

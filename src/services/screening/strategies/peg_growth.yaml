@@ -1,0 +1,22 @@
+# Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# Licensed under Apache-2.0 and modified for daily_stock_analysis.
+name: peg_growth
+display_name: PEG估值成长
+description: 最新披露归母净利润为正、同比增长15%至100%、营收增长且市盈率与利润增速百分数之比不超过1，按PEG升序
+version: "1.0"
+category: value
+tags: [peg_growth, experimental]
+analysis_skills: [growth_quality]
+evaluation_profile: {cohort: preopen_previous_close, risk_tier: medium, max_position_pct: 0.10}
+style:
+  risk_profile: balanced
+  holding_period: watchlist
+  market_regime: [growth, range_bound]
+  ui_badge: PEG估值成长
+screening:
+  enabled: true
+  market_scope: [cn]
+  selection_rule: peg_growth
+  hard_filters: {exclude_st: true, amount_min: 100000000, price_min: 0.01, pe_ttm_min: 0.01}
+  factor_weights: {value: 1.0}
+  max_output: 5

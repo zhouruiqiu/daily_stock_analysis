@@ -135,14 +135,37 @@ class DigestServiceTest(TestCase):
         self.assertEqual(stats["event_count"], 1)
         self.assertTrue(stats["sent"])
 
-    def test_flush_truncates_overflow(self) -> None:
+    def test_flush_delivers_overflow_in_separate_messages(self) -> None:
         service = NotificationDigestService(self.db, max_events=2)
         for i in range(4):
             service.record_event(content=f"事件 {i}", route_type="alert")
         sender = _Sender()
         stats = service.flush(slot="15:15", sender=sender)
-        self.assertEqual(stats["truncated"], 2)
+        self.assertEqual(stats["truncated"], 0)
+        self.assertEqual(stats["sent_count"], 4)
+        self.assertEqual(len(sender.sent), 2)
+        self.assertIn("事件 3", sender.sent[1][0])
         self.assertIn("另有 2 条", sender.sent[0][0])
+
+    def test_second_batch_failure_keeps_only_unsent_messages(self):
+        service = NotificationDigestService(self.db, max_events=2)
+        for text in ["普通消息 A", "普通消息 B", "📋 收盘交易计划"]:
+            service.record_event(content=text)
+
+        class FailAfterFirst(_Sender):
+            def send_with_results(self, content, **kwargs):
+                self.fail = bool(self.sent)
+                return super().send_with_results(content, **kwargs)
+
+        sender = FailAfterFirst()
+        stats = service.flush(slot="15:15", sender=sender)
+        self.assertIn("收盘交易计划", sender.sent[0][0])
+        self.assertFalse(stats["sent"])
+        self.assertEqual(service.pending_count(), 1)
+        retry = _Sender()
+        service.flush(slot="10:05", sender=retry)
+        self.assertIn("普通消息 B", retry.sent[0][0])
+        self.assertNotIn("收盘交易计划", retry.sent[0][0])
 
     def test_empty_flush_sends_nothing(self) -> None:
         sender = _Sender()
@@ -331,7 +354,7 @@ class SchedulerDigestSlotTest(TestCase):
         coordinator = IntradaySessionCoordinator(
             config_provider=lambda: config,
             phase_provider=lambda _now: MarketPhase.POSTMARKET,
-            trading_plan_provider=lambda: plan,
+            market_monitor=SimpleNamespace(current_state="sustained_down"),
         )
 
         def _record(self, **kwargs):
@@ -344,9 +367,12 @@ class SchedulerDigestSlotTest(TestCase):
 
         with patch.object(NotificationDigestService, "record_event", _record), patch.object(
             NotificationDigestService, "flush", _flush
-        ), patch("src.storage.DatabaseManager", return_value=None):
+        ), patch("src.storage.DatabaseManager", return_value=None), patch(
+            "src.services.portfolio_trading_plan_service.PortfolioTradingPlanService.build_plan", return_value=plan,
+        ) as build:
             coordinator.tick(datetime(2026, 8, 31, 15, 15))
 
+        self.assertEqual(build.call_args.kwargs["market_state"], "sustained_down")
         self.assertEqual([item[0] for item in operations], ["record", "flush"])
         self.assertIn("不构成收益保证或自动交易指令", operations[0][1])
 

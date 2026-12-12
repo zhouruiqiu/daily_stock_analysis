@@ -47,6 +47,7 @@ _SCREENING_KEYS = {
     "portfolio_profile",
     "scorecard_profile",
     "event_profile",
+    "selection_rule",
     "ranking_hints",
     "max_output",
 }
@@ -241,7 +242,17 @@ def load_strategy(filepath: Path) -> Strategy:
 
     hard_filters = HardFilterConfig(**hf_data)
     factor_weights = _validated_factor_weights(screening_data, filepath)
+    rule = screening_data.get("selection_rule", "")
+    if rule:
+        from src.services.screening.selection import RULE_REQUIREMENTS
+        from src.services.screening.scorer import factor_score_columns
+
+        if not isinstance(rule, str) or rule not in RULE_REQUIREMENTS or rule != data.get("name"):
+            raise ValueError(f"Unsupported selection_rule in {filepath.name}: {rule}")
+        if len(factor_weights) != 1 or not factor_weights.keys() <= factor_score_columns().keys():
+            raise ValueError(f"Rule ranking requires exactly one factor in {filepath.name}")
     screening = ScreeningConfig(
+        selection_rule=rule,
         enabled=screening_data.get("enabled", False),
         market_scope=screening_data.get("market_scope", ["cn"]),
         hard_filters=hard_filters,
@@ -367,7 +378,6 @@ def _strategy_dir_signature(strategies_dir: Path) -> tuple[tuple[str, int, int, 
 def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
     """List available screening strategies."""
     from src.services.screening.config import Config
-    from src.services.screening.filter import requires_daily_features
     from src.services.screening.scorer import normalized_factor_weights
 
     if strategies_dir is None:
@@ -377,7 +387,7 @@ def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
     infos: list[StrategyInfo] = []
     for s in strategies.values():
         try:
-            daily_required = requires_daily_features(s.screening.hard_filters)
+            daily_required = _needs_daily(s)
             infos.append(StrategyInfo(
                 name=s.name,
                 display_name=s.display_name,
@@ -663,7 +673,6 @@ def compare_strategies(
 ) -> dict[str, object]:
     """Compare two enabled strategies for strategy review and UI diff views."""
     from src.services.screening.config import Config
-    from src.services.screening.filter import requires_daily_features
 
     if strategies_dir is None:
         strategies_dir = Config.from_env().strategies_dir
@@ -675,8 +684,8 @@ def compare_strategies(
         missing = exc.args[0]
         raise ValueError(f"Strategy '{missing}' not found") from exc
 
-    base_daily = requires_daily_features(base.screening.hard_filters)
-    target_daily = requires_daily_features(target.screening.hard_filters)
+    base_daily = _needs_daily(base)
+    target_daily = _needs_daily(target)
     differences = {
         "identity": _mapping_diff(
             {
@@ -731,7 +740,19 @@ def compare_strategies(
     }
 
 
+def _needs_daily(strategy: Strategy) -> bool:
+    from src.services.screening.filter import requires_daily_features
+    from src.services.screening.selection import RULE_REQUIREMENTS
+
+    return (requires_daily_features(strategy.screening.hard_filters)
+            or "daily_k" in RULE_REQUIREMENTS.get(strategy.screening.selection_rule, ()))
+
+
 def _strategy_data_requirements(strategy: Strategy, *, daily_required: bool) -> list[str]:
+    from src.services.screening.selection import RULE_REQUIREMENTS
+
+    if strategy.screening.selection_rule:
+        return list(RULE_REQUIREMENTS[strategy.screening.selection_rule])
     requirements = ["snapshot"]
     if daily_required:
         requirements.append("daily_k")

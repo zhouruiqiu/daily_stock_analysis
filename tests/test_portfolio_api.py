@@ -86,6 +86,18 @@ class PortfolioApiTestCase(unittest.TestCase):
         )
         self.db.save_daily_data(df, code=symbol, data_source="portfolio-api-test")
 
+    def test_market_override_cannot_unlock_a_blocked_trading_plan(self):
+        service = PortfolioService()
+        account = service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        service.record_cash_ledger(account_id=account["id"], event_date=date.today(), direction="in", amount=100000)
+        with patch.object(Config.get_instance(), "portfolio_trading_plan_enabled", True):
+            for state in ("unknown", "sustained_down"):
+                with patch("api.v1.endpoints.portfolio._current_market_trend_state", return_value=state):
+                    response = self.client.get("/api/v1/portfolio/trading-plan", params={"market_state": "sustained_up"})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["market_state"], state)
+                self.assertFalse(response.json()["new_positions_allowed"])
+
     def _create_position(
         self,
         *,

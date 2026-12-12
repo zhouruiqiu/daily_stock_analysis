@@ -20,14 +20,14 @@ from src.services.portfolio_trading_plan_service import (
     format_trading_plan_digest,
     floor_to_lot,
 )
-from src.storage import Base, PortfolioRiskState
+from src.storage import Base, PortfolioRiskBaseline, PortfolioRiskState
 
 
 def _fake_db():
     class _Db:
         def __init__(self):
             self._engine = create_engine("sqlite://")
-            Base.metadata.create_all(self._engine, tables=[PortfolioRiskState.__table__])
+            Base.metadata.create_all(self._engine, tables=[PortfolioRiskState.__table__, PortfolioRiskBaseline.__table__])
             self._Session = sessionmaker(bind=self._engine)
 
         @contextlib.contextmanager
@@ -265,6 +265,16 @@ class TradingPlanDecisionTest(TestCase):
         self.assertEqual(self._plan(100_000, 50_000, 50_000, [], market_state="sustained_down").target_exposure_pct, 40.0)
         self.assertEqual(self._plan(100_000, 50_000, 50_000, [], market_state="sustained_up").target_exposure_pct, 80.0)
 
+    def test_explicit_account_never_falls_back_to_another_portfolio(self) -> None:
+        service = _service(_fake_db(), _Snapshot(100_000, 0, 100_000, []))
+        with self.assertRaisesRegex(ValueError, "account not found"):
+            service.build_plan(account_id=99)
+
+    def test_downtrend_blocks_additions_even_with_available_cash(self) -> None:
+        plan = self._plan(100_000, 5_000, 95_000, [], market_state="sustained_down")
+        self.assertFalse(plan.new_positions_allowed)
+        self.assertTrue(self._plan(100_000, 5_000, 95_000, []).new_positions_allowed)
+
     def test_no_unconditional_buy_action(self) -> None:
         plan = self._plan(
             100_000, 50_000, 50_000,
@@ -290,7 +300,7 @@ class TradingPlanDecisionTest(TestCase):
 
     def test_industry_capacity_is_shared_and_daily_prices_are_loaded_once(self):
         positions = [
-            dict(self._position(code, 300, 30, 9000, pnl=1), industry="银行")
+            dict(self._position(code, 300, 30, 9000, pnl=1), industry="银行", concepts="金融科技，数字化")
             for code in ("600001", "600002", "600003")
         ]
         service = _service(_fake_db(), _Snapshot(100000, 27000, 73000, positions), price=30, supports=(28,))
@@ -311,6 +321,8 @@ class TradingPlanDecisionTest(TestCase):
         self.assertTrue(any("行业" in reason for reason in plan.items[1].blocking_reasons))
         self.assertNotIn("0.80", format_trading_plan_digest(plan))
         self.assertNotIn("银行", format_trading_plan_digest(plan))
+        self.assertTrue(any("金融科技" in note and "27.0%" in note for note in plan.limitations))
+        self.assertNotIn("金融科技", format_trading_plan_digest(plan))
 
     def test_disjoint_dates_do_not_produce_a_correlation_warning(self):
         frames = {code: pd.DataFrame({
@@ -319,6 +331,49 @@ class TradingPlanDecisionTest(TestCase):
         notes = PortfolioTradingPlanService._correlation_notes(frames)
         self.assertTrue(any("无法判断" in note for note in notes))
         self.assertFalse(any("相关性较高" in note for note in notes))
+
+    def test_stale_provider_quote_is_not_a_trade_signal(self):
+        position = dict(self._position("600001", 300, 32, 9600), industry="测试")
+        service = _service(_fake_db(), _Snapshot(100000, 9600, 90400, [position]), price=32)
+        service._data_fetcher.get_realtime_quote = lambda *a, **k: SimpleNamespace(price=32, is_stale=True)
+        item = service.build_plan().items[0]
+        self.assertEqual(item.action, "observe")
+        self.assertIsNone(item.stop_price)
+        self.assertFalse(item.support_breached)
+
+    def test_unreliable_price_freezes_peak_and_cannot_trigger_exit(self):
+        db = _fake_db()
+        _service(db, _Snapshot(100000, 0, 100000, [])).build_plan()
+        position = self._position("600001", 300, 32, 9600)
+        position.update(industry="测试", price_stale=True, price_source="history_close")
+        for value in (0, 9600):
+            position["market_value_base"] = value
+            plan = _service(db, _Snapshot(89500 + value, value, 89500, [position])).build_plan()
+            self.assertFalse(plan.valuation_valid)
+            self.assertFalse(plan.new_positions_allowed)
+            self.assertEqual(plan.drawdown_pct, 0)
+            self.assertEqual(plan.items[0].action, "observe")
+            self.assertNotIn("实时价跌破", format_trading_plan_digest(plan))
+
+    def test_transfers_and_period_limits_survive_new_plan_requests(self):
+        db = _fake_db()
+
+        def observe(day, equity, net=90000):
+            snapshot = _Snapshot(equity, 0, equity, [])
+            snapshot.external_cash_flows = lambda *args: {1: net}
+            return _service(db, snapshot).build_plan(now=datetime(2026, 12, day), market_state="sustained_up")
+
+        observe(7, 100000, 100000)
+        self.assertEqual(observe(7, 90000).drawdown_pct, 0)
+        self.assertFalse(observe(8, 88650).new_positions_allowed)
+        self.assertTrue(observe(8, 90000).daily_halted)
+        self.assertFalse(observe(9, 90000).daily_halted)
+        self.assertTrue(observe(10, 86400).weekly_reduced)
+        self.assertEqual(observe(11, 89500).target_exposure_pct, 40)
+        locked = observe(14, 82800)
+        self.assertEqual(locked.risk_state, "drawdown_lock")
+        self.assertEqual(locked.target_exposure_pct, 40)
+        self.assertFalse(observe(21, 90000).weekly_reduced)
 
     def test_disclaimer_always_present(self) -> None:
         plan = self._plan(100_000, 50_000, 50_000, [])

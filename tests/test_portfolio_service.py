@@ -267,10 +267,14 @@ class PortfolioServiceTestCase(unittest.TestCase):
             currency="CNY",
         )
 
-        with patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(125.0, "unit-test")):
+        with patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(125.0, "unit-test")), patch(
+            "data_provider.base.DataFetcherManager.batch_get_stock_names"
+        ) as remote_names:
             snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
 
         pos = snapshot["accounts"][0]["positions"][0]
+        remote_names.assert_not_called()
+        self.assertEqual(pos["name"], "贵州茅台")
         self.assertAlmostEqual(pos["last_price"], 125.0, places=6)
         self.assertAlmostEqual(pos["market_value_base"], 1250.0, places=6)
         self.assertAlmostEqual(pos["unrealized_pnl_base"], 250.0, places=6)

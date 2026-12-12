@@ -61,6 +61,19 @@ def fetch_cn_snapshot(source: str = "efinance") -> pd.DataFrame:
         return _call_snapshot_wrapper(_fetch_akshare_em, source=source)
     elif source == "em_datacenter":
         return _call_snapshot_wrapper(_fetch_em_datacenter, source=source)
+    elif source == "tencent_close":
+        from data_provider.tencent_fetcher import TencentFetcher
+
+        day = datetime.strptime(get_screening_env_value("TUSHARE_TRADE_DATE"), "%Y%m%d").date()
+        cached = _read_last_good_snapshot(
+            _closing_cache_path(), required_columns=["code", "price", "amount", "name"],
+            required_snapshot_mode="eod", source_errors=[], fresh=True,
+        )
+        if (cached is not None and cached.attrs.get("bar_date") == day.isoformat()
+                and cached.attrs.get("last_good_snapshot_source") == "tencent"):
+            cached.attrs["snapshot_source"] = "tencent"
+            return cached
+        return _call_snapshot_wrapper(lambda: TencentFetcher().screening_close(day), source=source)
     elif source == "tushare":
         return _call_snapshot_wrapper(_fetch_tushare, source=source)
     else:
@@ -301,14 +314,34 @@ def snapshot_source_health_snapshot(
     return snapshot
 
 
+def _closing_cache_path() -> Path | None:
+    from src.services.screening.config import _resolve_fallback_snapshot_path, get_screening_env
+
+    directory = Path(get_screening_env_value("SCREENING_DATA_DIR") or "data/screening")
+    if _resolve_fallback_snapshot_path(get_screening_env(), directory) is None:
+        return None
+    return directory / "evaluation.close.json"
+
+
+def save_verified_close(session: date) -> bool | None:
+    """Keep one verified close before Tencent switches quotes to the next auction."""
+    from data_provider.tencent_fetcher import TencentFetcher
+
+    path = _closing_cache_path()
+    if path is not None:
+        frame = _call_snapshot_wrapper(lambda: TencentFetcher().screening_close(session), source="tencent_close")
+        return _write_last_good_snapshot(path, frame)
+    return None
+
+
 def _write_last_good_snapshot(
     path_like: str | Path | None,
     df: pd.DataFrame,
     *,
     source_priority: list[str] | None = None,
-) -> None:
+) -> bool:
     if path_like is None:
-        return
+        return False
     path = Path(path_like)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,6 +351,7 @@ def _write_last_good_snapshot(
             "metadata": {
                 "snapshot_source": str(df.attrs.get("snapshot_source", "")),
                 "snapshot_mode": str(df.attrs.get("snapshot_mode", "unknown")),
+                "bar_date": df.attrs.get("bar_date"),
                 "source_priority": [
                     str(source).strip()
                     for source in (source_priority or [])
@@ -333,8 +367,10 @@ def _write_last_good_snapshot(
         tmp_path = path.with_name(f".{path.name}.{time.time_ns()}.tmp")
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp_path.replace(path)
+        return True
     except Exception as exc:  # noqa: BLE001 - live snapshot should remain usable.
         logger.warning("Failed to write last-good snapshot cache %s: %s", path, exc)
+        return False
 
 
 def _read_last_good_snapshot(
@@ -425,6 +461,8 @@ def _read_last_good_snapshot(
 
     cached.attrs["snapshot_source"] = "last_good_cache"
     cached.attrs["snapshot_mode"] = str(metadata.get("snapshot_mode", "unknown"))
+    if metadata.get("bar_date"):
+        cached.attrs["bar_date"] = metadata["bar_date"]
     cached.attrs["fallback_used"] = not fresh
     cached.attrs["cache_used"] = True
     cached.attrs["stale"] = not fresh
@@ -668,7 +706,7 @@ def _fetch_tushare() -> pd.DataFrame:
     )
     daily_basic = pro.daily_basic(
         trade_date=trade_date,
-        fields="ts_code,turnover_rate,volume_ratio,pe,pb,total_mv,circ_mv",
+        fields="ts_code,trade_date,turnover_rate,volume_ratio,pe,pe_ttm,pb,total_mv,circ_mv",
     )
     stock_basic = pro.stock_basic(
         exchange="",
@@ -681,7 +719,15 @@ def _fetch_tushare() -> pd.DataFrame:
     if daily_basic is None or daily_basic.empty:
         raise RuntimeError(f"tushare daily_basic returned empty data for {trade_date}")
 
-    return _prepare_tushare_snapshot(daily, daily_basic, stock_basic)
+    if "trade_date" not in daily or not daily["trade_date"].astype(str).eq(trade_date).all():
+        raise RuntimeError("Tushare returned an unexpected trading session")
+    if "trade_date" in daily_basic:
+        if not daily_basic["trade_date"].astype(str).eq(trade_date).all():
+            raise RuntimeError("Tushare returned mismatched valuation dates")
+        daily_basic = daily_basic.drop(columns="trade_date")
+    snapshot = _prepare_tushare_snapshot(daily, daily_basic, stock_basic)
+    snapshot.attrs["bar_date"] = datetime.strptime(trade_date, "%Y%m%d").date().isoformat()
+    return snapshot
 
 
 def _configure_tushare_client(pro: object, *, token: str) -> None:
@@ -717,7 +763,13 @@ def _resolve_tushare_trade_date(pro) -> str:
         fields="cal_date,is_open",
     )
     if calendar is None or calendar.empty or "cal_date" not in calendar.columns:
-        raise RuntimeError("tushare trade_cal returned no open trading days")
+        from src.core.trading_calendar import get_effective_trading_date, get_trading_dates
+
+        latest = get_effective_trading_date("cn")
+        sessions = get_trading_dates("cn", latest, latest)
+        if sessions is None or sessions.empty:
+            raise RuntimeError("tushare trade_cal returned no open trading days")
+        return latest.strftime("%Y%m%d")
     return str(calendar["cal_date"].max())
 
 

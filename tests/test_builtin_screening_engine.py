@@ -31,7 +31,7 @@ SCREENING_ROOT = REPO_ROOT / "src" / "services" / "screening"
 # Original code written for this repo, not derived from AlphaSift: the
 # bundled-engine derivation notice does not apply to these files. Keep
 # this list explicit — anything not listed here is still checked.
-ORIGINAL_SCREENING_FILES = frozenset({"factor_mapping.py"})
+ORIGINAL_SCREENING_FILES = frozenset({"factor_mapping.py", "selection.py", "disclosures.py"})
 
 
 def test_screening_modelflare_channel_uses_shared_default_endpoint() -> None:
@@ -108,6 +108,12 @@ def test_bundled_strategies_are_loaded_from_the_internal_package() -> None:
     strategies = load_all_strategies(SCREENING_ROOT / "strategies")
 
     assert set(strategies) == {
+        "low_vol_relative_strength",
+        "sector_rotation",
+        "etf_rotation",
+        "vcp_breakout",
+        "earnings_surprise",
+        "peg_growth",
         "balanced_alpha",
         "blue_chip_income",
         "capital_heat",

@@ -1737,6 +1737,17 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 
 普通个股历史报告详情不再内嵌展示该报告提取出的 `source_type=analysis` 信号，也不会因打开报告详情而发起 `source_report_id=<recordId>` 的信号查询；需要查看结构化 AI 建议时统一进入 `/decision-signals` 页面筛选来源报告 ID、打开 `/decision-signals?sourceReportId=<recordId>` deep link，或按股票查询。填写来源报告 ID 或使用该 URL 参数时，Web 会发起 `source_type=analysis + source_report_id=<recordId>` 的精确查询，不叠加默认 `status=active` 等其他列表筛选，以保留旧报告 best-effort 懒回填语义。
 
+## 策略排行榜与交易计划
+
+运行调度器并启用 `STRATEGY_EVALUATION_ENABLED=true` 后，在 `/strategy-leaderboard` 切换盘前、开盘和盘中批次。按上海时间，09:25 的任务可在 09:30 前补跑，09:30 起完成的盘前候选不再按开盘价计收益。09:45、10:00 的实时信号不会补造。15:10 的收盘检查可在当天 18:00 前补跑。详情见[策略评测说明](screening-engine.md#全策略评测与策略排行榜)。
+
+- 默认取 `STRATEGY_EVALUATION_HORIZONS` 启用的最长期限。观察窗口可选最近 5、20、60 个到期批次，未到期的另列。模拟资金榜按每种策略独立回放，`STRATEGY_EVALUATION_CAPITAL` 默认为 100000 元，往返费用 `STRATEGY_EVALUATION_COST_BPS` 默认为 15 个基点。期末按已完整结算的批次计算，结算回撤不含未平仓期间的浮动损益。模拟资金与持仓账户相互独立。
+- `PORTFOLIO_TRADING_PLAN_ENABLED=true` 启用 `/portfolio/trading-plan`。Web 和收盘计划共用调度器记录的大盘状态。跨日期、跨午休或超过 20 分钟与两倍采样间隔中较长者的记录失效。大盘持续下跌或信号不足时暂停新增，`GET /api/v1/portfolio/trading-plan` 的 `market_state` 情景参数无法解除这两项限制。
+- 交易计划在取得有效估值时更新风险记录。首次有效观察建立日、周基准并保留已有组合峰值，以后跨日沿用上次有效权益，跨周重置周峰值。出入金按发生在两次估值区间末端处理，按比例调整参考权益。日亏损 1.5% 时当日暂停新增，周回撤 4% 时本周目标仓位不超过 40%，组合回撤达到 8% 时暂停新增并将目标限制在 40% 以内。缺价、持仓价格过期或汇率不可靠时不更新回撤。限制基于有效观察，无法保证实际最大亏损，也不会自动下单。
+- Web 的本周成交复盘展示所选账户从周一至查询日按代码汇总的买入减卖出股数，不计拆合股。通知省略个人金额、数量和盈亏。详见[通知聚合简报](notifications.md#通知聚合简报)。
+
+初始化数据库时自动创建 `portfolio_risk_baselines`、`intraday_market_states` 和 `strategy_daily_reviews`。Web 与调度器需要使用同一数据库。回退到先前版本时可保留新增表，不需要删除历史记录。
+
 ## 回测功能
 
 量化看板仅将活跃多头（`long`）交易纳入单笔期望、盈亏比、连胜/连败与夏普/索提诺统计（排除 `cash`/观望的 0% 收益样本稀释）；同一 `analysis_date` 的并发多头信号按等权组合计算当日收益后再跨日复利（例如同日两份多头信号各涨 10%，当日等权组合收益为 10% 而非 21%）。净值、回撤和夏普等指标基于该按分析日聚合的样本序列，跨日持有期可能存在重叠，计算中不模拟完整组合的动态资金分配与保证金约束。若多头持仓在某根日线跳空低开跌穿止损位（`open < stop_loss`），模拟退出价按 `min(stop_loss, open)` 成交。
@@ -2115,7 +2126,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 删除账户使用软删除语义：默认账户列表、快照、风险、录入入口和事件列表不再显示该账户，但交易、现金流水和公司行动不会被物理清理；如需纠正单条流水，需在账户归档前使用事件列表里的删除修正入口。
 - 交易去重优先使用账户内唯一的 `trade_uid`，缺失时回退到基于日期、代码、方向、数量、价格、费用、税费、币种的确定性哈希。
 - 手工录入和 CSV 提交卖单时，会在同一事务内校验交易日及后续持仓。若补录导致已有卖单超卖，回滚本次写入。手工 API 返回 `409 portfolio_oversell`，错误信息包含实际超卖的日期。CSV 将该行计入 `failed_count`。并发写入冲突仍可能返回 `409 portfolio_busy`。
-- 持仓快照的 `positions[]` 会返回 `price_source`、`price_date`、`price_stale`、`price_available` 等价格元信息；当天快照默认会先尝试实时行情，实时价不可用或非正值时再回退到 `as_of` 当天或之前最近的历史收盘价；传入 `include_realtime=false` 时会跳过实时行情并直接使用本地历史收盘价回退路径，Web 持仓页用该模式优先渲染持仓列表，避免外部实时行情源变慢时阻塞首屏。历史 `as_of` 快照不会拉取实时价，也不会再把成本价静默当作现价；缺价持仓会标记 `price_available=false` 并从市值与未实现盈亏汇总中排除。
+- 持仓快照的 `positions[]` 会返回 `price_source`、`price_date`、`price_stale`、`price_available` 等价格元信息；当天快照默认会先尝试实时行情，实时价不可用或非正值时再回退到 `as_of` 当天或之前最近的历史收盘价；传入 `include_realtime=false` 时会跳过实时行情并直接使用本地历史收盘价回退路径，Web 持仓页的快照和风险查询均请求实时估值，名称优先读取本地映射和证券索引，只对缺失名称发起远程查询。历史 `as_of` 快照不会拉取实时价，也不会再把成本价静默当作现价；缺价持仓会标记 `price_available=false` 并从市值与未实现盈亏汇总中排除。
 - 汇率刷新会先尝试在线源；若在线获取失败，则回退到最近一次缓存并标记 `is_stale=true`，避免快照和风险页整体不可用。
 - 当 `PORTFOLIO_FX_UPDATE_ENABLED=false` 时，手动刷新接口会明确返回“在线刷新已禁用”，页面不会误导为“当前没有可刷新的汇率对”。
 - 风险摘要包含集中度、回撤、止损接近度等信息；`sector_concentration` 会优先尝试按板块归类，失败时降级到 `UNCLASSIFIED`，不会阻断风险结果返回。成功获取的所属板块会按股票代码在进程内缓存 24 小时，重复打开持仓页时不再逐只重新请求数据源；获取失败或为空的结果不缓存，下次请求会重试。

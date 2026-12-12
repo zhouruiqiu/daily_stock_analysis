@@ -67,6 +67,7 @@ class ScreeningConfig:
     event_profile: dict[str, Any] = field(default_factory=dict)
     ranking_hints: str = ""
     max_output: int = 5
+    selection_rule: str = ""
 
 
 @dataclass
@@ -212,6 +213,7 @@ class Pick:
     deep_analysis_operation_advice: str = ""
     deep_analysis_trend_prediction: str = ""
     deep_analysis_risk_flags: list[str] = field(default_factory=list)
+    reason: str = ""
 
 
 @dataclass
@@ -243,6 +245,7 @@ class ScreenResult:
     post_analyzers: list[str] = field(default_factory=list)
     daily_enriched: bool = False
     daily_enrich_count: int = 0
+    daily_requested_count: int = 0
     risk_enabled: bool = True
     portfolio_diversity_enabled: bool = True
     portfolio_concentration_notes: list[str] = field(default_factory=list)

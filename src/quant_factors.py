@@ -270,6 +270,19 @@ def _wilder_smooth(values: np.ndarray, period: int) -> np.ndarray:
     return out
 
 
+def vcp_contraction_ratio(close: np.ndarray, high: np.ndarray, low: np.ndarray) -> Optional[float]:
+    """Compare the two prior trading ranges, excluding the breakout bar."""
+    if len(close) < 31:
+        return None
+
+    def width(window: slice) -> float:
+        average = float(np.mean(close[window]))
+        return float(np.max(high[window]) - np.min(low[window])) / average if average > 0 else 0.0
+
+    prior = width(slice(-31, -11))
+    return width(slice(-11, -1)) / prior if prior > 1e-9 else None
+
+
 def compute_quant_factors(df: pd.DataFrame, code: str) -> QuantFactorResult:
     """
     Compute Bollinger, Donchian, ATR/VCP, KDJ, ADX, OBV/VWAP/MFI, and Momentum/Risk factors.
@@ -424,25 +437,11 @@ def compute_quant_factors(df: pd.DataFrame, code: str) -> QuantFactorResult:
         hv_20 = float(np.std(log_ret, ddof=1) * math.sqrt(252.0) * 100.0) if len(log_ret) >= 2 else 0.0
         result.hv_20_annualized_pct = hv_20
 
-    if n >= 31:
-        # Exclude current bar so breakout-day expansion does not mask pre-breakout VCP tightness
-        recent_mean = float(np.mean(close[-11:-1]))
-        prior_mean = float(np.mean(close[-31:-11]))
-        recent_range = (
-            (float(np.max(high[-11:-1])) - float(np.min(low[-11:-1]))) / recent_mean
-            if recent_mean > 0
-            else 0.0
-        )
-        prior_range = (
-            (float(np.max(high[-31:-11])) - float(np.min(low[-31:-11]))) / prior_mean
-            if prior_mean > 0
-            else 0.0
-        )
-        if prior_range > 1e-9:
-            ratio = recent_range / prior_range
-            result.vcp_contraction_ratio = ratio
-            if ratio < 0.65:
-                signals.append(f"VCP volatility contraction ({ratio:.2f}x vs prior 20d)")
+    ratio = vcp_contraction_ratio(close, high, low)
+    if ratio is not None:
+        result.vcp_contraction_ratio = ratio
+        if ratio < 0.65:
+            signals.append(f"VCP volatility contraction ({ratio:.2f}x vs prior 20d)")
 
     # 4. KDJ (9, 3, 3)
     low_9 = pd.Series(low).rolling(9, min_periods=1).min().to_numpy(dtype=float)

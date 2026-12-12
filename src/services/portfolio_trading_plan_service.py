@@ -17,6 +17,7 @@ import logging
 import math
 from collections import defaultdict
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from itertools import combinations
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -56,6 +57,7 @@ def format_trading_plan_digest(plan: PortfolioTradingPlan) -> str:
         "caution": "警惕",
         "defensive": "防守",
         "drawdown_lock": "回撤锁定",
+        "unknown": "估值待确认",
     }
     lines = [
         "📋 收盘交易计划",
@@ -63,6 +65,12 @@ def format_trading_plan_digest(plan: PortfolioTradingPlan) -> str:
         "账户明细已隐藏，完整计划请登录 Web 查看。",
         "",
     ]
+    if not getattr(plan, "valuation_valid", True):
+        lines.append("估值不完整，风险状态沿用上次记录，暂停新增。")
+    if getattr(plan, "daily_halted", False):
+        lines.append("当日风险限制生效，暂停新增。")
+    if getattr(plan, "weekly_reduced", False):
+        lines.append("本周风险限制生效，降低目标持有比例。")
     for item in plan.items:
         lines.append(
             f"{item.stock_name} {item.stock_code}｜"
@@ -123,7 +131,7 @@ class PortfolioTradingPlanService:
         market_state: str = "neutral",
         now: Optional[datetime] = None,
     ) -> PortfolioTradingPlan:
-        generated_at = now or datetime.now()
+        generated_at = now or datetime.now(ZoneInfo("Asia/Shanghai"))
         snapshot = self._get_portfolio_service().get_portfolio_snapshot(account_id=account_id)
 
         account = self._pick_account(snapshot, account_id)
@@ -137,20 +145,45 @@ class PortfolioTradingPlanService:
         cash_pct = self._safe_pct(cash, equity)
         target_exposure = self._target_exposure(market_state, profile)
 
-        peak_equity, drawdown_pct, risk_state = self._update_risk_state(
-            resolved_account_id, equity, generated_at
+        positions = list(account.get("positions") or [])
+        valid = bool(resolved_account_id) and not account.get("fx_stale") and all(
+            not pos.get("price_stale") and pos.get("price_available", True)
+            and (self._float(pos.get("last_price")) or 0) > 0 for pos in positions
         )
-
         limitations: List[str] = [_DISCLAIMER]
+        portfolio = self._get_portfolio_service()
+        net_cash = 0.0
+        if valid and hasattr(portfolio, "external_cash_flows"):
+            try:
+                net_cash = sum(portfolio.external_cash_flows(
+                    resolved_account_id, generated_at.date(), account.get("base_currency", "CNY")
+                ).values())
+            except ValueError:
+                valid = False
+        peak_equity, drawdown_pct, risk_state, daily, weekly = self._risk_observation(
+            resolved_account_id, equity, generated_at, net_cash, valid
+        )
+        if weekly or risk_state == DrawdownRiskState.DRAWDOWN_LOCK.value:
+            target_exposure = min(target_exposure, profile.target_exposure_sustained_down)
 
         blocking: List[str] = []
-        new_positions_allowed = True
-        if cash_pct < profile.min_cash_pct * 100:
+        if not valid:
+            blocking.append("账户、行情或汇率不完整，暂停更新回撤，禁止新增仓位")
+        if daily:
+            blocking.append(f"已触发单日亏损 {profile.daily_loss_circuit_pct:.1%} 熔断，当日禁止新增仓位")
+        if weekly:
+            limitations.append(f"已触发本周回撤 {profile.weekly_drawdown_reduce_pct:.0%}，本周目标仓位降至 {target_exposure:.0%}")
+        if market_state == "sustained_down":
+            blocking.append("大盘持续下跌，暂停新增仓位")
+        elif market_state not in ("neutral", "sustained_up"):
+            blocking.append("缺少有效大盘样本，暂停新增仓位")
+        new_positions_allowed = not blocking
+        if valid and cash_pct < profile.min_cash_pct * 100:
             new_positions_allowed = False
             blocking.append(
                 f"现金比例 {cash_pct:.1f}% 低于 {profile.min_cash_pct:.0%} 下限，优先恢复现金"
             )
-        if exposure_pct > target_exposure * 100 + 5:
+        if valid and exposure_pct > target_exposure * 100 + 5:
             new_positions_allowed = False
             blocking.append(
                 f"当前仓位 {exposure_pct:.1f}% 高于目标 {target_exposure:.0%}，先降后加"
@@ -161,8 +194,19 @@ class PortfolioTradingPlanService:
         if not new_positions_allowed:
             blocking.append("禁止亏损补仓（红线规则）")
 
-        positions = list(account.get("positions") or [])
-        industries = self._industries(positions) if positions and profile.industry_cap else {}
+        industries, themes = self._classifications(positions) if positions and profile.industry_cap else ({}, {})
+        for title, members in (("行业", industries), ("题材", themes)):
+            groups = defaultdict(dict)
+            for pos in positions:
+                labels = members.get(pos["symbol"])
+                for label in ([labels] if isinstance(labels, str) else labels or []):
+                    groups[label][pos["symbol"]] = float(pos.get("market_value_base") or 0)
+            for label, holdings in groups.items():
+                if len(holdings) > 1:
+                    weight = self._safe_pct(sum(holdings.values()), equity)
+                    limitations.append(f"同一{title}「{label}」合计 {weight:.1f}%（{'、'.join(holdings)}）")
+        if len(positions) > 1 and len(themes) < len(positions):
+            limitations.append("部分持仓缺少题材数据，仅统计已识别的共同题材。")
         industry_room = defaultdict(lambda: equity * profile.industry_cap)
         for position in positions:
             industry = industries.get(position["symbol"])
@@ -186,6 +230,8 @@ class PortfolioTradingPlanService:
             industry = industries.get(code)
             room = industry_room[industry] if industry else None
             trend, quote, quality, history[code] = self._load_market_context(code)
+            if not valid:
+                quality = "missing" if quality == "missing" else "partial"
             item = self._build_item(
                 position, equity, risk_state, new_positions_allowed,
                 trend=trend, quote=quote, quality=quality, daily=history[code],
@@ -198,7 +244,13 @@ class PortfolioTradingPlanService:
             items.append(item)
         limitations.extend(self._correlation_notes(history))
 
+        weekly_review = None
+        if resolved_account_id and hasattr(self.db, "get_session"):
+            from src.services.strategy_review_service import portfolio_week
+
+            weekly_review = portfolio_week(self.db, generated_at.date(), resolved_account_id)
         return PortfolioTradingPlan(
+            weekly_review=weekly_review,
             generated_at=generated_at,
             as_of=str(account.get("as_of") or generated_at.date().isoformat()),
             total_equity=round(equity, 2),
@@ -211,6 +263,8 @@ class PortfolioTradingPlanService:
             drawdown_pct=round(drawdown_pct, 2),
             risk_state=risk_state,
             new_positions_allowed=new_positions_allowed,
+            valuation_valid=valid, daily_halted=daily, weekly_reduced=weekly,
+            market_state=market_state,
             portfolio_blocking_reasons=blocking,
             items=items,
             limitations=limitations,
@@ -241,8 +295,9 @@ class PortfolioTradingPlanService:
         pnl_pct = position.get("unrealized_pnl_pct")
 
         price = self._float(getattr(quote, "price", None)) or snapshot_price
-        if price <= 0:
+        if price <= 0 or not self._float(getattr(quote, "price", None)):
             price = snapshot_price
+            quality = "missing" if quality == "missing" else "partial"
 
         weight_pct = self._safe_pct(market_value, equity)
         tier = classify_volatility_tier(code)
@@ -261,7 +316,7 @@ class PortfolioTradingPlanService:
         ]
         take_profits = sorted({round(value, 2) for value in resistances[:2]})
 
-        support_breached = bool(nearest_support and 0 < price < nearest_support)
+        support_breached = bool(quality == "ok" and nearest_support and 0 < price < nearest_support)
         break_pct = (
             round((nearest_support - price) / nearest_support * 100, 2)
             if support_breached and nearest_support
@@ -319,7 +374,11 @@ class PortfolioTradingPlanService:
 
         reduce_condition = None
         exit_condition = None
-        if nearest_support:
+        if quality != "ok":
+            max_reduce_quantity = None
+            stop_price = trailing_stop = nearest_support = None
+            take_profits = []
+        elif nearest_support:
             reduce_condition = f"收盘价跌破 {nearest_support} 或仓位超过 {cap_pct:.0f}% 上限"
             exit_condition = f"有效跌破 {nearest_support} 超过 3% 且次日无法收回"
         if max_additional and action == TradingAction.ADD_IF_CONFIRMED.value and not entry_condition:
@@ -363,10 +422,10 @@ class PortfolioTradingPlanService:
         risk_state: str,
         quality: str,
     ) -> Tuple[str, str]:
-        if quality == "missing":
+        if quality != "ok":
             return (
                 TradingAction.OBSERVE.value,
-                "日K或实时行情缺失，暂不给确定性建议",
+                "估值或行情数据不完整，等待有效报价",
             )
         locked = risk_state == DrawdownRiskState.DRAWDOWN_LOCK.value
         if support_breached:
@@ -403,11 +462,6 @@ class PortfolioTradingPlanService:
             return (
                 TradingAction.OBSERVE.value,
                 f"仓位 {weight_pct:.1f}% 接近上限 {cap_pct:.0f}%，禁止自然加仓",
-            )
-        if pnl_pct is not None and pnl_pct <= -20 and quality != "ok":
-            return (
-                TradingAction.OBSERVE.value,
-                "深度浮亏且数据质量下降，等待完整数据再决策",
             )
         return (
             TradingAction.HOLD.value,
@@ -456,19 +510,50 @@ class PortfolioTradingPlanService:
         equity: float,
         now: datetime,
     ) -> Tuple[float, float, str]:
+        return self._risk_observation(account_id, equity, now, 0, True)[:3]
+
+    def _risk_observation(self, account_id: int, equity: float, now: datetime, net_cash: float, valid: bool):
+        """Keep period limits latched. Adjust reference values for transfers since the previous sample."""
+        from src.storage import PortfolioRiskBaseline, PortfolioRiskState
+
         profile = self.risk_profile
-        from src.storage import PortfolioRiskState
-
+        today = now.date()
         with self.db.session_scope() as session:
-            row = (
-                session.query(PortfolioRiskState)
-                .filter(PortfolioRiskState.account_id == account_id)
-                .one_or_none()
-            )
+            row = session.query(PortfolioRiskState).filter_by(account_id=account_id).one_or_none()
+            base = session.get(PortfolioRiskBaseline, account_id)
             peak = float(row.peak_equity) if row else 0.0
-            new_peak = max(peak, equity)
-            drawdown = (new_peak - equity) / new_peak if new_peak > 0 else 0.0
+            if not valid:
+                return (peak, row.drawdown_pct if row else 0.0, row.risk_state if row else "unknown",
+                        bool(base and base.day == today and base.day_halted),
+                        bool(base and base.day.isocalendar()[:2] == today.isocalendar()[:2] and base.week_reduced))
 
+            if base is None:
+                base = PortfolioRiskBaseline(account_id=account_id, day=today, equity=equity,
+                                             net_cash=net_cash, day_open=equity, week_peak=equity)
+                session.add(base)
+            if base.day != today:
+                base.day_open = base.equity
+                base.day_halted = False
+                if base.day.isocalendar()[:2] != today.isocalendar()[:2]:
+                    base.week_peak = base.equity
+                    base.week_reduced = False
+            # Treat transfers as occurring at the end of this observation period.
+            flow = net_cash - base.net_cash
+            if flow and equity >= 0 and equity - flow > 0:
+                scale = equity / (equity - flow)
+                peak *= scale
+                base.day_open *= scale
+                base.week_peak *= scale
+            elif flow and base.equity <= 0:
+                peak = base.day_open = base.week_peak = equity
+            base.week_peak = max(base.week_peak, equity)
+            if base.day_open > 0 and equity <= base.day_open * (1 - profile.daily_loss_circuit_pct):
+                base.day_halted = True
+            if base.week_peak > 0 and equity <= base.week_peak * (1 - profile.weekly_drawdown_reduce_pct):
+                base.week_reduced = True
+            base.day, base.equity, base.net_cash = today, equity, net_cash
+            peak = max(peak, equity)
+            drawdown = (peak - equity) / peak if peak > 0 else 0.0
             if drawdown >= profile.max_drawdown_pct:
                 state = DrawdownRiskState.DRAWDOWN_LOCK.value
             elif drawdown >= profile.defensive_drawdown_pct:
@@ -477,32 +562,22 @@ class PortfolioTradingPlanService:
                 state = DrawdownRiskState.CAUTION.value
             else:
                 state = DrawdownRiskState.NORMAL.value
-
             if row is None:
-                session.add(
-                    PortfolioRiskState(
-                        account_id=account_id,
-                        peak_equity=new_peak,
-                        risk_state=state,
-                        drawdown_pct=drawdown * 100,
-                        locked_at=now.replace(tzinfo=None) if state == DrawdownRiskState.DRAWDOWN_LOCK.value else None,
-                    )
-                )
+                row = PortfolioRiskState(account_id=account_id)
+                session.add(row)
+            row.peak_equity, row.risk_state, row.drawdown_pct = peak, state, drawdown * 100
+            if state == DrawdownRiskState.DRAWDOWN_LOCK.value:
+                row.locked_at = row.locked_at or now.replace(tzinfo=None)
             else:
-                row.peak_equity = new_peak
-                row.risk_state = state
-                row.drawdown_pct = drawdown * 100
-                if state == DrawdownRiskState.DRAWDOWN_LOCK.value and row.locked_at is None:
-                    row.locked_at = now.replace(tzinfo=None)
-
-        return new_peak, drawdown * 100, state
+                row.locked_at = None
+            return peak, drawdown * 100, state, bool(base.day_halted), bool(base.week_reduced)
 
     # ---- 数据上下文 ----
 
-    def _industries(self, positions: list) -> dict[str, str]:
+    def _classifications(self, positions: list) -> tuple[dict, dict]:
         from src.services.portfolio_risk_service import PortfolioRiskService
         from src.services.screening.config import Config
-        from src.services.screening.industry import load_industry_map
+        from src.services.screening.industry import load_industry_map, _merge_label_text
         from src.services.screening.normalize import normalize_code
         from src.services.screening.source_guard import call_with_timeout
 
@@ -512,12 +587,15 @@ class PortfolioTradingPlanService:
                 mapping.update(load_industry_map(path))
             except (OSError, ValueError) as exc:
                 logger.warning("Industry mapping unavailable: %s", type(exc).__name__)
-        industries = {}
+        industries, themes = {}, {}
         for position in positions:
             code = position["symbol"]
             name = position.get("industry")
-            if not name and position.get("market", "cn") == "cn":
-                name = mapping.get(normalize_code(code), {}).get("industry")
+            labels = _merge_label_text("", position.get("concepts", ""))
+            if position.get("market", "cn") == "cn":
+                mapped = mapping.get(normalize_code(code), {})
+                name = name or mapped.get("industry")
+                labels = _merge_label_text(labels, mapped.get("concepts", ""))
                 if not name:
                     try:
                         boards = call_with_timeout(
@@ -525,11 +603,17 @@ class PortfolioTradingPlanService:
                             timeout_sec=5, label="portfolio industry",
                         )
                         name = PortfolioRiskService._pick_primary_board_name(boards, industry_only=True)
+                        for board in boards:
+                            kind = str(board.get("type", "")).lower()
+                            if "概念" in kind or "concept" in kind:
+                                labels = _merge_label_text(labels, board.get("name", ""))
                     except Exception as exc:
                         logger.warning("Industry unavailable for %s: %s", code, type(exc).__name__)
             if name and str(name).strip():
                 industries[code] = str(name).strip()
-        return industries
+            if labels:
+                themes[code] = labels.split(",")
+        return industries, themes
 
     @staticmethod
     def _correlation_notes(history: dict) -> list[str]:
@@ -568,7 +652,10 @@ class PortfolioTradingPlanService:
             if df is not None and not getattr(df, "empty", True) and len(df) >= 20:
                 trend = self._get_trend_analyzer().analyze(df, code)
             try:
+                from src.services.portfolio_service import stale_portfolio_quote
                 quote = fetcher.get_realtime_quote(code, log_final_failure=False)
+                if stale_portfolio_quote(quote, code):
+                    quote = None
             except Exception as exc:
                 logger.debug("[TradingPlan] Quote failed for %s: %s", code, exc)
         except Exception as exc:
@@ -599,6 +686,7 @@ class PortfolioTradingPlanService:
             for account in accounts:
                 if int(account.get("account_id") or 0) == int(account_id):
                     return account
+            raise ValueError(f"Active account not found: {account_id}")
         if not accounts:
             return {
                 "account_id": account_id or 0,
@@ -663,6 +751,6 @@ class PortfolioTradingPlanService:
             if value is None:
                 return None
             result = float(value)
-            return result if result == result else None  # NaN guard
+            return result if math.isfinite(result) else None
         except (TypeError, ValueError):
             return None

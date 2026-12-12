@@ -7,7 +7,7 @@ import copy
 import logging
 import math
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -19,6 +19,7 @@ from src.services.screening.context import build_llm_context
 from src.services.screening.daily import enrich_daily_features
 from src.services.screening.dsa_provider import apply_dsa_provider_context
 from src.services.screening.filter import (
+    _has_theme_evidence,
     apply_hard_filters,
     hard_filter_rejection_summary,
     hard_filter_waterfall,
@@ -94,6 +95,8 @@ def screen(
     progress_callback: Callable[[int, str], None] | None = None,
     daily_history_fetcher: Callable[..., pd.DataFrame] | None = None,
     snapshot_df: pd.DataFrame | None = None,
+    signal_date: date | None = None,
+    batch_cache: dict | None = None,
     allow_snapshot_mode_override: bool = False,
 ) -> ScreenResult:
     """Execute stock screening with the given strategy.
@@ -160,6 +163,7 @@ def screen(
             progress_callback=progress_callback,
             daily_history_fetcher=daily_history_fetcher,
             snapshot_df=snapshot_df,
+            signal_date=signal_date, batch_cache=batch_cache,
             allow_snapshot_mode_override=allow_snapshot_mode_override,
         )
 
@@ -191,6 +195,8 @@ def _screen_with_config(
     progress_callback: Callable[[int, str], None] | None = None,
     daily_history_fetcher: Callable[..., pd.DataFrame] | None = None,
     snapshot_df: pd.DataFrame | None = None,
+    signal_date: date | None = None,
+    batch_cache: dict | None = None,
     allow_snapshot_mode_override: bool = False,
 ) -> ScreenResult:
     if market not in ("cn", "us"):
@@ -230,7 +236,25 @@ def _screen_with_config(
 
     # 2. Fetch snapshot
     _emit_progress(progress_callback, 25, "正在读取全市场快照")
-    if snapshot_df is None:
+    rule = screening.selection_rule
+    if rule:
+        from src.core.trading_calendar import get_effective_trading_date
+        from src.services.screening.selection import closing_snapshot, etf_candidates
+
+        signal_date = signal_date or get_effective_trading_date("cn")
+        if rule == "etf_rotation":
+            snapshot_df = etf_candidates(signal_date)
+        elif snapshot_df is None:
+            snapshot_df = closing_snapshot(signal_date, _required_snapshot_columns(snapshot_filters))
+        elif (snapshot_df.attrs.get("bar_date") != signal_date.isoformat()
+              or snapshot_df.attrs.get("snapshot_mode") not in {"eod", "previous_close"}):
+            raise RuntimeError("Expected a verified closing snapshot for the signal date")
+        if rule == "peg_growth" and "pe_ttm" in snapshot_df:
+            snapshot_df = snapshot_df.assign(pe_ratio=pd.to_numeric(snapshot_df["pe_ttm"], errors="coerce"))
+        # These rules rank a complete, dated universe. No random rotation or AI reranking.
+        use_llm, daily_requested, selection_seed = False, False, ""
+        analyzer_names = []
+    elif snapshot_df is None:
         snapshot_df = fetch_snapshot_with_fallback(
             config.snapshot_source_priority,
             required_columns=_required_snapshot_columns(snapshot_filters),
@@ -255,7 +279,9 @@ def _screen_with_config(
         else config.industry_provider
     )
     effective_industry_provider = str(effective_industry_provider or "none").strip().lower()
-    if effective_industry_map_files or effective_industry_provider not in {"", "none", "off", "false"}:
+    if (not rule or rule == "sector_rotation") and (
+        effective_industry_map_files or effective_industry_provider not in {"", "none", "off", "false"}
+    ):
         snapshot_df, industry_notes = enrich_industry_concepts(
             snapshot_df,
             map_files=effective_industry_map_files,
@@ -265,7 +291,9 @@ def _screen_with_config(
             provider_cache_ttl_hours=config.industry_provider_cache_ttl_hours,
         )
         degradation.extend(_industry_degradation_notes(industry_notes))
-    snapshot_count = len(snapshot_df)
+    if screening.hard_filters.require_theme_evidence and not _has_theme_evidence(snapshot_df).any():
+        raise RuntimeError("Theme heat data unavailable for the entire snapshot")
+    snapshot_count = snapshot_df.attrs.get("universe_size", len(snapshot_df))
     snapshot_source = str(snapshot_df.attrs.get("snapshot_source", ""))
     source_errors = [str(item) for item in snapshot_df.attrs.get("source_errors", [])]
     degradation.extend(f"Snapshot source fallback: {item}" for item in source_errors)
@@ -295,6 +323,22 @@ def _screen_with_config(
         f"快照筛选完成，保留 {after_filter_count} 条候选",
     )
 
+    rule_daily_count = 0
+    daily_requested_count = 0
+    if rule:
+        from src.services.screening.selection import rank_candidates
+
+        if not df.empty:
+            df = rank_candidates(
+                df, screening, signal_date, config, daily_history_fetcher,
+                batch_cache if batch_cache is not None else {},
+            )
+        after_filter_count = len(df)
+        rule_daily_count = int(df.attrs.get("daily_success_count", 0))
+        daily_requested_count = snapshot_count if rule == "etf_rotation" else int(df.attrs.get("daily_requested_count", 0))
+        missing = df.attrs.get("missing_count", 0) or len(df.attrs.get("daily_errors", []))
+        if missing:
+            degradation.append(f"Daily data unavailable for {missing} instruments")
     if df.empty:
         return ScreenResult(
             strategy=strategy,
@@ -310,13 +354,14 @@ def _screen_with_config(
             analysis_skills=list(effective_analysis_skills),
             effective_factor_weights=normalized_factor_weights(screening),
             post_analyzers=analyzer_names,
-            daily_enriched=False,
+            daily_enriched=bool(rule_daily_count), daily_enrich_count=rule_daily_count,
+            daily_requested_count=daily_requested_count,
             risk_enabled=config.risk_enabled,
             portfolio_diversity_enabled=config.portfolio_diversity_enabled,
         )
 
-    daily_enriched = False
-    daily_enrich_count = 0
+    daily_enriched = bool(rule_daily_count)
+    daily_enrich_count = rule_daily_count
     if daily_needed or daily_requested:
         provisional = _sort_screened_candidates(compute_screen_scores(df, screening), screening)
         enrich_count = min(daily_limit, len(provisional))
@@ -332,10 +377,14 @@ def _screen_with_config(
                 cache_ttl_seconds=config.daily_history_cache_ttl_hours * 3600,
                 max_workers=config.daily_fetch_max_workers,
                 history_fetcher=daily_history_fetcher,
+                as_of=signal_date,
             )
             daily_enriched = True
             daily_errors = [str(item) for item in enriched.attrs.get("daily_errors", [])]
+            daily_requested_count = enrich_count
             daily_enrich_count = int(enriched.attrs.get("daily_success_count", len(enriched)))
+            if daily_needed and not daily_enrich_count:
+                raise RuntimeError("No daily history available for any candidate")
             daily_source_counts = dict(enriched.attrs.get("daily_source_counts", {}) or {})
             daily_quality_flag_counts = dict(enriched.attrs.get("daily_quality_flag_counts", {}) or {})
             daily_source_order_notes = [str(item) for item in enriched.attrs.get("daily_source_order_notes", [])]
@@ -410,13 +459,14 @@ def _screen_with_config(
             source_errors=source_errors,
             post_analyzers=analyzer_names,
             daily_enriched=daily_enriched,
-            daily_enrich_count=daily_enrich_count,
+            daily_enrich_count=daily_enrich_count, daily_requested_count=daily_requested_count,
             risk_enabled=config.risk_enabled,
             portfolio_diversity_enabled=config.portfolio_diversity_enabled,
         )
 
     # 4. Compute screen_score
-    df = _sort_screened_candidates(compute_screen_scores(df, screening), screening)
+    if not rule:
+        df = _sort_screened_candidates(compute_screen_scores(df, screening), screening)
 
     # 5. Take Top K for LLM ranking
     top_k = min(
@@ -428,11 +478,15 @@ def _screen_with_config(
 
     # 6. Build Pick list
     picks = _df_to_picks(df_top)
+    if rule:
+        for pick, reason in zip(picks, df_top["reason"]):
+            pick.reason = reason
 
     # 6.5. Host-provided candidate context, e.g. DSA realtime quote,
     # fundamentals, and news. This runs before LLM ranking so L2 can use it.
     _emit_progress(progress_callback, 52, "正在补充候选行情与基本面")
-    degradation.extend(apply_dsa_provider_context(picks, context))
+    if not rule:
+        degradation.extend(apply_dsa_provider_context(picks, context))
     llm_fallback_picks = [copy.deepcopy(pick) for pick in picks]
 
     # 7. L2 LLM ranking
@@ -647,7 +701,7 @@ def _screen_with_config(
         deep_analysis_requested=("dsa" in analyzer_names),
         post_analyzers=analyzer_names,
         daily_enriched=daily_enriched,
-        daily_enrich_count=daily_enrich_count,
+        daily_enrich_count=daily_enrich_count, daily_requested_count=daily_requested_count,
         risk_enabled=config.risk_enabled,
         portfolio_diversity_enabled=config.portfolio_diversity_enabled,
         portfolio_concentration_notes=portfolio_concentration_notes,

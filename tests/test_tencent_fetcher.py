@@ -630,3 +630,22 @@ def test_tencent_fetcher_does_not_multiply_star_market_volume() -> None:
     # volume * close / amount should be ~1 when units are consistent.
     ratio = float(df.iloc[1]["volume"]) * float(df.iloc[1]["close"]) / float(df.iloc[1]["amount"])
     assert 0.99 < ratio < 1.01
+
+
+def test_screening_close_rejects_other_sessions_and_intraday_quotes(monkeypatch):
+    _set_market_roster(monkeypatch, ("600000.SH", "000001.SZ", "920001.BJ"))
+    session = datetime(2026, 12, 7).date()
+    fetcher = TencentFetcher()
+    with patch("data_provider.tencent_fetcher.requests.get") as request:
+        for stamp in ["20261204160000", "20261207145959", "20261207150500"]:
+            request.return_value = _quote_response("\n".join(
+                _market_quote(s, price="10.5", timestamp=stamp) for s in ["sh600000", "sz000001", "bj920001"]
+            ))
+            if stamp != "20261207150500":
+                with pytest.raises(RuntimeError, match="No verified close"):
+                    fetcher.screening_close(session)
+            else:
+                frame = fetcher.screening_close(session)
+                assert frame.attrs["bar_date"] == "2026-12-07"
+                assert frame.change_pct.tolist() == pytest.approx([5, 5, 5])
+                assert frame.amount.sum() == 300000000

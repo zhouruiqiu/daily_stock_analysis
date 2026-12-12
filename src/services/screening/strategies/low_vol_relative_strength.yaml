@@ -1,0 +1,22 @@
+# Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# Licensed under Apache-2.0 and modified for daily_stock_analysis.
+name: low_vol_relative_strength
+display_name: 低波相对强势
+description: 在流动性主板股中选择近20日波动最低30%、站上MA20且跑赢沪深300的股票，按超额排序
+version: "1.0"
+category: trend
+tags: [low_vol_relative_strength, experimental]
+analysis_skills: [momentum_quality]
+evaluation_profile: {cohort: preopen_previous_close, risk_tier: low, max_position_pct: 0.10}
+style:
+  risk_profile: defensive
+  holding_period: swing
+  market_regime: [risk_off, range_bound]
+  ui_badge: 低波相对强势
+screening:
+  enabled: true
+  market_scope: [cn]
+  selection_rule: low_vol_relative_strength
+  hard_filters: {exclude_st: true, amount_min: 100000000, price_min: 0.01, market_cap_min: 1}
+  factor_weights: {momentum: 1.0}
+  max_output: 5

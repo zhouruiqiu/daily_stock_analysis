@@ -124,8 +124,12 @@ def screening_status(config: Config = Depends(get_config_dep)) -> Dict[str, Any]
 
 @router.get("/evaluation/status")
 def strategy_evaluation_status(config: Config = Depends(get_config_dep), db: DatabaseManager = Depends(get_database_manager)) -> Dict[str, Any]:
-    runs=db.list_strategy_evaluation_runs(limit=1)
-    return {"enabled":bool(config.strategy_evaluation_enabled),"time":config.strategy_evaluation_time,"top_n":config.strategy_evaluation_top_n,"horizons":config.strategy_evaluation_horizons,"latest_run":runs[0] if runs else None}
+    from src.services.strategy_review_service import latest_review
+
+    runs = db.list_strategy_evaluation_runs(limit=1)
+    return {"enabled": bool(config.strategy_evaluation_enabled), "time": config.strategy_evaluation_time,
+            "top_n": config.strategy_evaluation_top_n, "horizons": config.strategy_evaluation_horizons,
+            "latest_run": runs[0] if runs else None, "review": latest_review(db)}
 
 
 @router.get("/evaluation/runs")
@@ -143,7 +147,7 @@ def strategy_evaluation_run_detail(run_id: str, db: DatabaseManager = Depends(ge
 
 @router.get("/evaluation/leaderboard")
 def strategy_evaluation_leaderboard(
-    horizon: str = Query("5d", pattern="^(1d|3d|5d)$"),
+    horizon: Optional[str] = Query(None, pattern="^(1d|3d|5d)$"),
     window: int = Query(20, ge=5, le=120),
     cohort: str = Query(
         "preopen_previous_close",
@@ -152,8 +156,11 @@ def strategy_evaluation_leaderboard(
     db: DatabaseManager = Depends(get_database_manager),
     config: Config = Depends(get_config_dep),
 ) -> Dict[str, Any]:
-    return StrategyOutcomeService(db_manager=db, cost_bps=config.strategy_evaluation_cost_bps).get_leaderboard(
-        horizon,
+    horizons = config.strategy_evaluation_horizons
+    return StrategyOutcomeService(
+        db_manager=db, cost_bps=config.strategy_evaluation_cost_bps, capital=config.strategy_evaluation_capital,
+    ).get_leaderboard(
+        horizon or f"{max(horizons)}d",
         window=window,
         cohort=cohort,
     )
@@ -168,8 +175,14 @@ def strategy_evaluation_strategy_history(strategy: str, db: DatabaseManager = De
 @router.post("/evaluation/run-now")
 def strategy_evaluation_run_now(config: Config = Depends(get_config_dep), db: DatabaseManager = Depends(get_database_manager)) -> Dict[str, Any]:
     if not config.strategy_evaluation_enabled: raise api_error(409,"strategy_evaluation_disabled","策略评测尚未启用")
-    from datetime import date
-    return StrategyEvaluationService(db_manager=db,top_n=config.strategy_evaluation_top_n,benchmark_code=config.strategy_evaluation_benchmark).run_daily(date.today())
+    from src.core.trading_calendar import get_market_now, resolve_historical_daily_bar_date
+
+    day = get_market_now("cn").date()
+    if resolve_historical_daily_bar_date("cn", day, "premarket") is None:
+        raise api_error(409, "strategy_evaluation_not_trading_day", "当前不是可确认的 A 股交易日")
+    return StrategyEvaluationService(
+        db_manager=db, top_n=config.strategy_evaluation_top_n, benchmark_code=config.strategy_evaluation_benchmark,
+    ).run_daily(day)
 
 
 @router.get("/strategies")
@@ -239,6 +252,12 @@ def screening_check(
     if request.market not in strategy.screening.market_scope:
         raise api_error(422, "screening_invalid_market", "Strategy does not support this market.")
     checks = check_hard_filters(request.snapshot, strategy.screening.hard_filters)
+    if strategy.screening.selection_rule:
+        checks.append({
+            "filter": strategy.screening.selection_rule, "field": "selection_rule", "source_field": None,
+            "threshold": strategy.description, "current_value": None, "status": "missing", "passed": None,
+            "missing_reason": "requires_full_screening",
+        })
     return ScreeningCheckResponse(
         strategy=strategy.name,
         strategy_version=strategy.version,

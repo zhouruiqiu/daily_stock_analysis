@@ -1125,3 +1125,17 @@ class TestBaostockFetcher(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_guarded_connect_accepts_both_baostock_login_signatures():
+    import baostock.common.context as context
+    import baostock.common.contants as constants
+    import baostock.util.socketutil as sockets
+    from data_provider.baostock_fetcher import baostock_socket_io_guard
+
+    with BAOSTOCK_SESSION_LOCK, patch.object(context, "default_socket", None, create=True), \
+            patch.object(sockets.socket, "socket") as socket_factory, baostock_socket_io_guard():
+        for args in [(), ("",)]:
+            sockets.SocketUtil().connect(*args)
+            assert context.default_socket is socket_factory.return_value
+            context.default_socket.connect.assert_called_with((constants.BAOSTOCK_SERVER_IP, constants.BAOSTOCK_SERVER_PORT))

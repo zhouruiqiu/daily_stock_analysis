@@ -243,9 +243,121 @@ def test_dragon_board_requires_realtime_theme_confirmation() -> None:
     assert screening.scoring_profile["theme_heat_unknown_score"] == 15.0
     assert screening.scoring_profile["topic_alignment_unknown_score"] == 10.0
 
+    from src.services.screening.pipeline import screen
+
+    unclassified = pd.DataFrame([{"code": "600000", "name": "样例", "price": 10.0}])
+    unclassified.attrs["snapshot_mode"] = "realtime"
+    with pytest.raises(RuntimeError, match="Theme heat data unavailable"):
+        screen("dragon_board", snapshot_df=unclassified, industry_provider="none", industry_map_files=[])
+
 
 def test_value_strategy_names_match_structured_factor_capabilities() -> None:
     strategies = load_all_strategies(STRATEGY_DIR)
 
     assert strategies["quality_value"].display_name == "低估值稳健"
     assert strategies["blue_chip_income"].display_name == "大盘低估值防守"
+
+
+def test_dated_price_rules_share_a_complete_window_and_exclude_future_bars(monkeypatch):
+    from datetime import date
+    from src.core.trading_calendar import get_trading_dates
+    from src.services.screening.config import Config
+    from src.services.screening.pipeline import screen
+    from src.services.screening import selection
+
+    day = date(2026, 12, 11)
+    dates = get_trading_dates("cn", date(2026, 8, 1), day)[-61:]
+    codes = ["600001", "600002", "600003", "600004"]
+    snapshot = pd.DataFrame([dict(code=code, name=code, price=12, change_pct=1, total_mv=1e10,
+                                  industry="测试", amount=2e8) for code in codes])
+    snapshot.attrs.update(bar_date=day.isoformat(), snapshot_mode="previous_close")
+    config = Config.from_env(overrides={"INDUSTRY_PROVIDER": "none"})
+    calls = []
+
+    def history(code, **kwargs):
+        calls.append(code)
+        i = codes.index(code) if code in codes else -1
+        close = [10 + (i + 1) * j * 0.01 for j in range(61)]
+        if i == 3:
+            close = [10] * 30 + [10, 12] * 10 + [12] * 10 + [13]
+        bars = pd.DataFrame({"date": dates, "open": close, "close": close, "volume": [100] * 60 + [200 if i == 3 else 100]})
+        bars["high"], bars["low"] = bars.close + 0.01, bars.close - 0.01
+        bars.loc[61] = [pd.Timestamp("2026-12-14"), 1, 1, 1, 1, 1]
+        return bars
+
+    monkeypatch.setattr(selection, "_fetch_daily_sina", history)
+    options = dict(config=config, snapshot_df=snapshot, signal_date=day, daily_history_fetcher=history, batch_cache={})
+    assert [p.code for p in screen("low_vol_relative_strength", **options).picks] == ["600001"]
+    assert [p.code for p in screen("vcp_breakout", **options).picks] == ["600004"]
+    leaders = screen("sector_rotation", **options).picks
+    assert len(leaders) == 1 and leaders[0].code == "600004" and "测试" in leaders[0].reason
+    assert sorted(calls) == ["000300", *codes]
+    options.update(batch_cache={}, daily_history_fetcher=lambda *a, **kw: history(*a, **kw).drop(index=3))
+    with pytest.raises(RuntimeError, match="Insufficient daily coverage"):
+        screen("vcp_breakout", **options)
+    snapshot.attrs["snapshot_mode"] = "realtime"
+    with pytest.raises(RuntimeError, match="closing snapshot"):
+        screen("vcp_breakout", **options)
+
+
+def test_fundamental_rules_require_published_reports_and_matching_prior_profit_guidance(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from src.services.screening import disclosures
+    from src.services.screening.pipeline import screen
+
+    day = date(2026, 11, 2)
+    codes = ["600001", "600002", "600003", "600004"]
+    snapshot = pd.DataFrame([dict(code=c, name=c, price=15, amount=2e8, pe_ratio=-1, pe_ttm=15) for c in codes])
+    snapshot.attrs.update(bar_date=day.isoformat(), snapshot_mode="eod")
+    reports = [dict(SECURITY_CODE=c, REPORTDATE="2026-09-30", PARENT_NETPROFIT=110,
+                    SJLTZ=25 if i != 1 else 10, YSTZ=10, NOTICE_DATE="2026-10-26",
+                    UPDATE_DATE="2026-11-04" if i == 2 else "2026-10-26", PUBLISHNAME="行业")
+               for i, c in enumerate(codes)]
+    reports[-1]["NOTICE_DATE"] = "2026-11-03"
+    guides = [dict(SECURITY_CODE=c, REPORT_DATE="2026-09-30", PREDICT_FINANCE_CODE=k,
+                   NOTICE_DATE=t, PREDICT_AMT_UPPER=v) for c, k, t, v in [
+                       ("600001", "004", "2026-10-12", 100), ("600001", "001", "2026-10-14", 120),
+                       ("600002", "004", "2026-10-26", 50), ("600002", "002", "2026-10-10", 1),
+                       ("600003", "004", "2026-10-10", 10), ("600004", "004", "2026-10-10", 10),
+                   ]]
+
+    def response(url, *, params, timeout):
+        if "2026-09-30" not in params["filter"]:
+            return SimpleNamespace(json=lambda: {"code": 9201})
+        rows = reports if params["reportName"] == "RPT_LICO_FN_CPD" else guides
+        return SimpleNamespace(json=lambda: {"result": {"data": rows, "count": len(rows), "pages": 1}})
+
+    monkeypatch.setattr(disclosures, "_eastmoney_get", response)
+    disclosures._quarter.cache_clear()
+    try:
+        for strategy, detail in [("earnings_surprise", "10.0%"), ("peg_growth", "PEG 0.60")]:
+            picks = screen(strategy, snapshot_df=snapshot, signal_date=day).picks
+            assert [p.code for p in picks] == ["600001"]
+            assert detail in picks[0].reason
+    finally:
+        disclosures._quarter.cache_clear()
+
+
+def test_etf_rotation_excludes_negative_momentum_and_allows_cash(monkeypatch):
+    from types import SimpleNamespace
+    from src.config import Config
+    from src.services import etf_rotation_service as rotation
+    from src.services.screening.pipeline import screen
+
+    dates = pd.bdate_range(end="2026-12-11", periods=180)
+    prices = pd.DataFrame({"510300": range(100, 280), "510500": range(300, 120, -1)}, index=dates)
+    config = Config(etf_rotation_pool=list(prices), etf_rotation_top_n=2, etf_rotation_scoring_mode="return")
+    monkeypatch.setattr("src.config.get_config", lambda: config)
+    monkeypatch.setattr("data_provider.DataFetcherManager", lambda: SimpleNamespace(get_stock_name=lambda c, **kw: c))
+    monkeypatch.setattr(rotation, "load_closes", lambda *a, **kw: rotation.LoadedPrices(prices, dates[0].date()))
+    assert [p.code for p in screen("etf_rotation", signal_date=dates[-1].date()).picks] == ["510300"]
+    prices["510300"] = prices["510500"]
+    assert not screen("etf_rotation", signal_date=dates[-1].date()).picks
+
+    from src.services.screening.selection import InsufficientCoverage
+    import pytest
+    config.etf_rotation_pool = ["510300", "510500", "159915", "512100", "588000", "510050"]
+    monkeypatch.setattr(rotation, "load_closes", lambda *a, **kw: rotation.LoadedPrices(prices[["510300"]], dates[0].date()))
+    with pytest.raises(InsufficientCoverage, match="1/6"):
+        screen("etf_rotation", signal_date=dates[-1].date())

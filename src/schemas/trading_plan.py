@@ -96,6 +96,11 @@ class PortfolioTradingPlan:
     drawdown_pct: float
     risk_state: str
     new_positions_allowed: bool
+    valuation_valid: bool = True
+    daily_halted: bool = False
+    weekly_reduced: bool = False
+    market_state: str = "neutral"
+    weekly_review: Optional[dict] = None
     portfolio_blocking_reasons: List[str] = field(default_factory=list)
     items: List[TradingPlanItem] = field(default_factory=list)
     limitations: List[str] = field(default_factory=list)
@@ -114,6 +119,11 @@ class PortfolioTradingPlan:
             "drawdown_pct": self.drawdown_pct,
             "risk_state": self.risk_state,
             "new_positions_allowed": self.new_positions_allowed,
+            "valuation_valid": self.valuation_valid,
+            "daily_halted": self.daily_halted,
+            "weekly_reduced": self.weekly_reduced,
+            "market_state": self.market_state,
+            "weekly_review": self.weekly_review,
             "portfolio_blocking_reasons": list(self.portfolio_blocking_reasons),
             "limitations": list(self.limitations),
             "items": [

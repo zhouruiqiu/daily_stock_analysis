@@ -1,0 +1,22 @@
+# Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# Licensed under Apache-2.0 and modified for daily_stock_analysis.
+name: sector_rotation
+display_name: 行业相对强度轮动
+description: 按行业近20日超额收益中位数选择强势行业，每个行业取一只强于行业中位数且站上MA20的股票
+version: "1.0"
+category: trend
+tags: [sector_rotation, experimental]
+analysis_skills: [bull_trend]
+evaluation_profile: {cohort: preopen_previous_close, risk_tier: medium, max_position_pct: 0.10}
+style:
+  risk_profile: balanced
+  holding_period: swing
+  market_regime: [risk_on, rotation]
+  ui_badge: 行业相对强度轮动
+screening:
+  enabled: true
+  market_scope: [cn]
+  selection_rule: sector_rotation
+  hard_filters: {exclude_st: true, amount_min: 100000000, price_min: 0.01, market_cap_min: 1}
+  factor_weights: {momentum: 1.0}
+  max_output: 5

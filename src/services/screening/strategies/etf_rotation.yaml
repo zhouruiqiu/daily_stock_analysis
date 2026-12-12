@@ -1,0 +1,22 @@
+# Derived from AlphaSift revision 9f522747caafd3c0b1ddb7e14d5cf44c8580b6cf.
+# Licensed under Apache-2.0 and modified for daily_stock_analysis.
+name: etf_rotation
+display_name: ETF趋势轮动
+description: 按已配置ETF池及轮动因子选出正动量基金，允许空选，独立于股票行情
+version: "1.0"
+category: trend
+tags: [etf_rotation, experimental]
+analysis_skills: [market_timing, ma_golden_cross]
+evaluation_profile: {cohort: preopen_previous_close, risk_tier: medium, max_position_pct: 0.10}
+style:
+  risk_profile: balanced
+  holding_period: swing
+  market_regime: [rotation, range_bound]
+  ui_badge: ETF趋势轮动
+screening:
+  enabled: true
+  market_scope: [cn]
+  selection_rule: etf_rotation
+  hard_filters: {exclude_st: false}
+  factor_weights: {momentum: 1.0}
+  max_output: 5

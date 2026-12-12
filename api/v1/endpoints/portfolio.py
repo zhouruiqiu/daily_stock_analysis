@@ -637,13 +637,14 @@ def commit_csv_import(
         "from the portfolio snapshot, market trend state, realtime quotes and technical supports. "
         "Plan only; no orders are placed automatically."
     ),
-    responses={403: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    responses={400: {"model": ErrorResponse}, 403: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
 )
 def get_trading_plan(
     account_id: Optional[int] = Query(None, description="Optional account id; default picks the largest active account"),
     market_state: Optional[str] = Query(
         None,
-        description="Market trend state override: neutral | sustained_up | sustained_down; default reads live state when available",
+        pattern="^(neutral|sustained_up|sustained_down)$",
+        description="Market scenario override. Cannot lift a downtrend or missing-sample block.",
     ),
 ) -> JSONResponse:
     config = get_config()
@@ -655,29 +656,29 @@ def get_trading_plan(
                 "message": "PORTFOLIO_TRADING_PLAN_ENABLED 未启用；交易计划只读生成，开启后不涉及自动下单。",
             },
         )
-    resolved_state = (market_state or "").strip() or _current_market_trend_state()
+    live_state = _current_market_trend_state()
+    resolved_state = live_state
+    if market_state and (live_state in {"neutral", "sustained_up"} or market_state == "sustained_down"):
+        resolved_state = market_state
     service = PortfolioTradingPlanService(DatabaseManager())
     try:
         plan = service.build_plan(account_id=account_id, market_state=resolved_state)
         return JSONResponse(content=plan.to_dict())
+    except ValueError as exc:
+        raise _bad_request(exc)
     except Exception as exc:
         raise _internal_error("Build trading plan failed", exc)
 
 
 def _current_market_trend_state() -> str:
-    """Best-effort live market trend state; neutral on any failure."""
-    try:
-        from src.services.intraday_market_monitor import (
-            IntradayMarketMonitor,
-            MarketTrendState,
-        )
+    """Use the same recent sequence as the monitoring process."""
+    from src.services.intraday_market_monitor import read_trend
 
-        monitor = IntradayMarketMonitor(notifications_enabled=False)
-        snapshot = monitor.run_once()
-        return MarketTrendState(snapshot.state).value
-    except Exception as exc:  # noqa: BLE001 - fallback to neutral, plan still computes
-        logger.warning("[TradingPlan] Market state unavailable, using neutral: %s", exc)
-        return "neutral"
+    try:
+        return read_trend(DatabaseManager(), get_config().intraday_market_monitor_interval_minutes)
+    except Exception as exc:
+        logger.warning("Trading plan trend unavailable: %s", type(exc).__name__)
+        return "unknown"
 
 
 @router.post(

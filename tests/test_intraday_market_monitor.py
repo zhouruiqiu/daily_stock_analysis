@@ -99,7 +99,7 @@ def test_three_falling_samples_enter_sustained_down() -> None:
 def test_large_daily_drop_alerts_on_first_sample_without_monotonic_sequence() -> None:
     notifier = _Notifier()
     monitor = IntradayMarketMonitor(
-        index_provider=lambda: _rows(2950, 9700, 1900, change_pct=-2.0),
+        index_provider=_SequenceProvider([_rows(2950, 9700, 1900, change_pct=-2.0), []]),
         notifier=notifier,
         threshold_pct=0.35,
         drop_alert_pct=1.5,
@@ -115,6 +115,8 @@ def test_large_daily_drop_alerts_on_first_sample_without_monotonic_sequence() ->
     }
     assert len(notifier.messages) == 1
     assert "相对昨收大幅下跌" in notifier.messages[0][0]
+    missing = monitor.run_once(datetime(2026, 8, 14, 9, 40))
+    assert missing.valid_index_count == 0 and len(notifier.messages) == 1
 
 
 def test_below_threshold_and_insufficient_indices_stay_neutral() -> None:
@@ -183,3 +185,31 @@ def test_state_transition_notifies_once_then_notifies_recovery() -> None:
     assert "持续上涨" in notifier.messages[0][0]
     assert "趋势解除" in notifier.messages[1][0]
     assert monitor.current_state is MarketTrendState.NEUTRAL
+
+
+def test_published_trend_is_shared_but_expires_between_sessions(tmp_path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from src.storage import IntradayMarketState
+    from src.services.intraday_market_monitor import publish_trend, read_trend
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'trend.db'}")
+    IntradayMarketState.__table__.create(engine)
+
+    @contextmanager
+    def session_scope():
+        with Session(engine) as session, session.begin():
+            yield session
+
+    db = SimpleNamespace(session_scope=session_scope)
+    samples = [_rows(p, p, p) for p in (100, 99.7, 99.4)]
+    monitor = IntradayMarketMonitor(index_provider=_SequenceProvider(samples), notifications_enabled=False)
+    for minute in (0, 10, 20):
+        sample = monitor.run_once(datetime(2026, 12, 11, 10, minute))
+        publish_trend(db, sample)
+    assert read_trend(db, 10, datetime(2026, 12, 11, 10, 21)) == "sustained_down"
+    assert read_trend(db, 10, datetime(2026, 12, 11, 13, 1)) == "unknown"
+    assert read_trend(db, 10, datetime(2026, 12, 14, 10, 21)) == "unknown"
+    engine.dispose()
