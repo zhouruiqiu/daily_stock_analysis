@@ -6,11 +6,11 @@ import math
 import pandas as pd
 
 from src.core.trading_calendar import get_trading_dates
+from src.services.screening import snapshot
 from src.services.screening.daily import _fetch_daily_sina, aligned_history, enrich_daily_features
 from src.services.screening.disclosures import earnings_candidates, published_reports
 from src.services.screening.normalize import normalize_code
 from src.services.screening.scorer import factor_score_columns
-from src.services.screening.snapshot import fetch_snapshot_with_fallback
 from src.services.screening.config import _has_tushare_token, get_screening_env, screening_runtime_env
 
 RULE_REQUIREMENTS = {
@@ -29,7 +29,7 @@ def closing_snapshot(session: date, required: list[str]) -> pd.DataFrame:
         sources = ["tencent_close"]
         if _has_tushare_token(get_screening_env()):
             sources.insert(0, "tushare")
-        return fetch_snapshot_with_fallback(sources, required_columns=required, required_snapshot_mode="eod")
+        return snapshot.fetch_snapshot_with_fallback(sources, required_columns=required, required_snapshot_mode="eod")
 
 
 class InsufficientCoverage(RuntimeError):
