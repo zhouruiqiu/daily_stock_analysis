@@ -243,3 +243,27 @@ def test_open_review_deduplicates_each_direction_without_changing_morning(db):
     assert len(messages) == 2 and "开盘异动" in messages[0] and "-5.00%" in messages[1]
     assert report(db, DAY, 100000)["opening_review"]["changes"]["600036"] == 6
     assert read_events(db, DAY)[DAY]["publish"] == batch("600036")
+
+
+def test_worker_config_reload_keeps_previous_close_until_screening(db, monkeypatch):
+    from src.services.daily_pick_market import DailyPickMarket
+
+    current = datetime(2026, 12, 8, 8, 45, tzinfo=ZoneInfo("Asia/Shanghai"))
+    calls = []
+
+    def previous_close(self, day, **kwargs):
+        calls.append(day)
+        return pd.DataFrame({"change_pct": [0.3]})
+
+    monkeypatch.setattr(StrategyEvaluationService, "_load_snapshot", previous_close)
+    monkeypatch.setattr(StrategyEvaluationService, "_load_strategies", staticmethod(lambda: {"trend": "preopen_previous_close"}))
+    monkeypatch.setattr(StrategyEvaluationService, "_screen", lambda *a, **kw: SimpleNamespace(picks=[]))
+    monkeypatch.setattr(DailyPickMarket, "prepare", Quotes.prepare)
+    monkeypatch.setattr("src.services.daily_pick_service.get_market_now", lambda _: current)
+    scheduler = StrategyEvaluationScheduler(config_provider=lambda: Config(daily_picks_enabled=True),
+                                           task_launcher=lambda task: task())
+    scheduler.tick(current)
+    current = current.replace(hour=9, minute=0)
+    assert not scheduler.tick(current)["errors"]
+    assert read_events(db, DAY, kinds=["draft"])[DAY]["draft"]["regime"] == "neutral"
+    assert calls == [DAY]

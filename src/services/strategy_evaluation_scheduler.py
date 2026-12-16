@@ -216,12 +216,19 @@ class StrategyEvaluationScheduler:
         if not self._picks_lock.acquire(blocking=False):
             return
         try:
-            if self.picks_service is None or (self._picks_config is not None and self._picks_config is not config):
+            # The standalone worker rebuilds Config on every poll. Keep the warmed
+            # pre-open snapshot when the effective settings have not changed.
+            settings = (
+                config.strategy_evaluation_capital, config.strategy_evaluation_cost_bps,
+                config.strategy_evaluation_daily_notify, config.strategy_evaluation_weekly_notify,
+                tuple(config.strategy_evaluation_horizons),
+            ) if self.picks_service is None or self._picks_config is not None else None
+            if self.picks_service is None or self._picks_config != settings:
                 from src.services.daily_pick_service import DailyPickService
 
                 self.picks_service = DailyPickService(config, daily=self.daily_service, outcome=self.outcome_service,
                                                      notifier=self.notifier)
-                self._picks_config = config
+                self._picks_config = settings
             self.picks_service.run(current)
         except Exception as exc:
             logger.warning("Daily picks failed: %s", type(exc).__name__)
