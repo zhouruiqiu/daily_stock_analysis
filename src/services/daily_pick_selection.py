@@ -96,7 +96,9 @@ def shortlist(run, prep, board, account, market, previous):
         ))
     result["picks"] = select(candidates, account)
     if groups.keys() - context.keys():
-        result["warnings"].append("部分新闻或公告不可用，相关候选已排除")
+        result["warnings"].append(f"{len(groups.keys() - context.keys())} 只候选缺少可核验公告，已排除")
+    if any(not info.get("news") for info in context.values()):
+        result["warnings"].append("部分个股新闻缺失，消息评分仅参考可用公告及快讯")
     if not result["picks"]:
         result["reason"] = "无满足数据、评分和风控要求的标的"
     return result

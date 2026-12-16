@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
@@ -13,6 +14,11 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+
+from src.core.trading_calendar import get_market_now
+from src.services.screening.source_guard import call_with_timeout
+
+logger = logging.getLogger(__name__)
 
 _NEGATIVE_EVENT_KEYWORDS = {
     "减持": ("减持", "拟减持", "被动减持"),
@@ -209,43 +215,142 @@ def _collect_candidate_context_row(
         return None, [*errors, f"{code} context: {exc}"]
 
 
+def _sina_titles(code: str, kind: str, now: datetime) -> list[tuple[datetime, str]]:
+    from bs4 import BeautifulSoup
+
+    symbol = _tencent_symbol_for_code(code)
+    if not symbol or not re.fullmatch(r"[0-9]{6}", code):
+        return []
+    path = (f"vCB_AllNewsStock/symbol/{symbol}" if kind == "news"
+            else f"vCB_AllBulletin/stockid/{code}")
+    response = requests.get(f"https://vip.stock.finance.sina.com.cn/corp/go.php/{path}.phtml", timeout=5)
+    response.raise_for_status()
+    page = BeautifulSoup(response.content, "html.parser", from_encoding="gb18030")
+    if not page.title or f"({code})" not in page.title.get_text():
+        raise ValueError("Unexpected Sina issuer")
+    items = []
+    for link in page.select("#con02-7 .datelist a[href]"):
+        if kind == "announcement" and f"stockid={code}&" not in link["href"]:
+            continue
+        stamp = " ".join(str(link.previous_sibling).split())
+        try:
+            published = datetime.strptime(stamp, "%Y-%m-%d %H:%M" if kind == "news" else "%Y-%m-%d")
+        except ValueError:
+            continue
+        title = link.get_text(strip=True)
+        if title and (now.date() - timedelta(days=45) <= published.date()
+                      and published <= now.replace(tzinfo=None)):
+            items.append((published, f"{stamp} 新浪 {title}"))
+    return items
+
+
+def _recent_titles(items: list[tuple[datetime, str]], limit: int) -> str:
+    ordered = [text for _, text in sorted(items, key=lambda pair: pair[0], reverse=True)]
+    return _compress_text(" | ".join(_dedupe(ordered)[:max(limit, 1)]), max_len=520)
+
+
 def fetch_stock_news_summary(code: str, *, limit: int = 3) -> str:
     import akshare as ak
 
-    df = ak.stock_news_em(symbol=str(code).zfill(6))
-    if df is None or df.empty:
-        return ""
+    code = str(code).zfill(6)
+    now = get_market_now("cn")
     items = []
-    for _, row in df.head(max(limit, 1)).iterrows():
-        title = _first_value(row, ["新闻标题", "标题", "title"])
-        published_at = _first_value(row, ["发布时间", "时间", "date"])
-        source = _first_value(row, ["文章来源", "来源", "source"])
-        text = " ".join(item for item in [published_at, source, title] if item)
-        if text:
-            items.append(text)
-    return _compress_text(" | ".join(_dedupe(items)), max_len=520)
+    try:
+        df = call_with_timeout(ak.stock_news_em, symbol=code, timeout_sec=6, label="Eastmoney stock news")
+        for _, row in df.iterrows():
+            title = _first_value(row, ["新闻标题", "标题", "title"])
+            published_at = _first_value(row, ["发布时间", "时间", "date"])
+            stamp = pd.to_datetime(published_at, errors="coerce")
+            if pd.isna(stamp) or not title:
+                continue
+            if stamp.tzinfo is not None:
+                stamp = stamp.tz_convert("Asia/Shanghai").tz_localize(None)
+            if stamp > now.replace(tzinfo=None) or stamp.date() < now.date() - timedelta(days=45):
+                continue
+            source = _first_value(row, ["文章来源", "来源", "source"])
+            items.append((stamp.to_pydatetime(), f"{published_at} {source} {title}"))
+    except Exception as exc:
+        logger.warning("Eastmoney news unavailable for %s: %s", code, type(exc).__name__)
+    if not items or max(t for t, _ in items) < now.replace(tzinfo=None) - timedelta(days=1):
+        try:
+            items.extend(_sina_titles(code, "news", now))
+        except Exception as exc:
+            logger.warning("Sina news unavailable for %s: %s", code, type(exc).__name__)
+    return _recent_titles(items, limit)
+
+
+def _eastmoney_notices(codes: list[str], now: datetime, limit: int) -> dict[str, str]:
+    from src.services.screening.snapshot import _eastmoney_get
+
+    start = now.date() - timedelta(days=45)
+    params = dict(stock_list=",".join(codes), page_index=1, page_size=100, ann_type="A",
+                  client_source="web", sort_columns="sort_date", sort_types=-1,
+                  begin_time=start.isoformat(), end_time=now.date().isoformat())
+    items = {code: [] for code in codes}
+    # The feed is globally ordered. A busy issuer can fill the first page.
+    for page in range(1, 6):
+        params["page_index"] = page
+        payload = _eastmoney_get("https://np-anotice-stock.eastmoney.com/api/security/ann",
+                                 params=params, timeout=5).json()
+        data = payload.get("data") or {}
+        if payload.get("success") != 1 or not isinstance(data.get("list"), list):
+            raise ValueError("Invalid Eastmoney announcement response")
+        if int(data.get("page_index", page)) != page:
+            raise ValueError("Unexpected announcement page")
+        for notice in data["list"]:
+            title = _safe_text(notice.get("title"))
+            day = pd.to_datetime(notice.get("notice_date"), errors="coerce")
+            if not title or pd.isna(day) or not start <= day.date() <= now.date():
+                continue
+            display = notice.get("display_time")
+            if display and str(display)[:19] > now.strftime("%Y-%m-%d %H:%M:%S"):
+                continue
+            for issuer in notice.get("codes") or []:
+                code = issuer.get("stock_code")
+                if code in items:
+                    text = f"{day.date()} {title}"
+                    if text not in items[code]:
+                        items[code].append(text)
+        if (not data["list"] or page * params["page_size"] >= int(data["total_hits"])
+                or all(len(v) >= limit for v in items.values())):
+            break
+    return {code: _compress_text(" | ".join(lines[:limit]), max_len=520)
+            for code, lines in items.items() if lines}
+
+
+def candidate_announcements(codes: set[str], *, limit: int = 3) -> dict[str, str]:
+    """Batch daily screening announcements and retry only missing issuers."""
+    now = get_market_now("cn")
+    ordered = sorted(c for c in codes if re.fullmatch(r"[0-9]{6}", c))
+    output = {}
+    for i in range(0, len(ordered), 10):
+        group = ordered[i:i + 10]
+        try:
+            output.update(call_with_timeout(_eastmoney_notices, group, now, limit,
+                                            timeout_sec=12, label="Eastmoney announcements"))
+        except Exception as exc:
+            logger.warning("Eastmoney announcement batch unavailable: %s", type(exc).__name__)
+            break
+    missing = [code for code in ordered if code not in output]
+    if missing:
+        with ThreadPoolExecutor(max_workers=_DEFAULT_MAX_WORKERS) as executor:
+            futures = {executor.submit(_sina_titles, code, "announcement", now): code for code in missing}
+            for future in as_completed(futures):
+                code = futures[future]
+                try:
+                    titles = _recent_titles(future.result(), limit)
+                    if titles:
+                        output[code] = titles
+                except Exception as exc:
+                    logger.warning("Sina announcements unavailable for %s: %s", code, type(exc).__name__)
+    logger.info("Daily announcements: Eastmoney=%d Sina=%d missing=%d",
+                len(ordered) - len(missing), len(output) - len(ordered) + len(missing), len(ordered) - len(output))
+    return output
 
 
 def fetch_stock_announcement_summary(code: str, *, limit: int = 3) -> str:
-    import akshare as ak
-
-    end = datetime.now().strftime("%Y%m%d")
-    start = (datetime.now() - timedelta(days=45)).strftime("%Y%m%d")
-    df = ak.stock_zh_a_disclosure_report_cninfo(
-        symbol=str(code).zfill(6),
-        market="沪深京",
-        start_date=start,
-        end_date=end,
-    )
-    if df is None or df.empty:
-        return ""
-    items = []
-    for _, row in df.head(max(limit, 1)).iterrows():
-        title = _first_value(row, ["公告标题", "标题", "announcementTitle", "title"])
-        date = _first_value(row, ["公告时间", "公告日期", "date"])
-        if title:
-            items.append(" ".join(item for item in [date, title] if item))
-    return _compress_text(" | ".join(_dedupe(items)), max_len=520)
+    code = str(code).zfill(6)
+    return candidate_announcements({code}, limit=max(1, limit)).get(code, "")
 
 
 def fetch_stock_fund_flow_summary(code: str) -> str:

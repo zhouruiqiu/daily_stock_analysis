@@ -267,3 +267,72 @@ def test_worker_config_reload_keeps_previous_close_until_screening(db, monkeypat
     assert not scheduler.tick(current)["errors"]
     assert read_events(db, DAY, kinds=["draft"])[DAY]["draft"]["regime"] == "neutral"
     assert calls == [DAY]
+
+
+def test_disclosures_match_issuer_page_and_time_and_fallback_only_for_missing(monkeypatch):
+    from src.services.screening import candidate_context as ctx, snapshot
+
+    now = datetime(2026, 12, 16, 9, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr(ctx, "get_market_now", lambda _: now)
+    pages, fallback = [], []
+
+    def fetch(url, params, timeout):
+        pages.append(params["page_index"])
+        notice = dict(codes=[{"stock_code": "600036"}], notice_date="2026-12-15", title="分红")
+        rows = [notice, notice, dict(notice, title="未来消息", display_time="2026-12-16 10:00:00:000"),
+                dict(notice, title="旧消息", notice_date="2025-10-01"),
+                dict(notice, title="其他股票", codes=[{"stock_code": "600519"}])]
+        if pages[-1] == 2:
+            rows = [dict(notice, title="减持", notice_date="2026-12-14")]
+        return SimpleNamespace(json=lambda: {"success": 1, "data": {"list": rows, "total_hits": 101}})
+
+    def sina(code, kind, stamp):
+        fallback.append(code)
+        return [(stamp, "股东会")]
+
+    monkeypatch.setattr(snapshot, "_eastmoney_get", fetch)
+    monkeypatch.setattr(ctx, "_sina_titles", sina)
+    summaries = ctx.candidate_announcements({"600036", "000975"})
+    assert summaries == {"600036": "2026-12-15 分红 | 2026-12-14 减持", "000975": "股东会"}
+    assert pages == [1, 2] and fallback == ["000975"]
+    assert "减持" in ctx.classify_negative_events({"announcement": summaries["600036"]})
+
+
+def test_sina_recovers_403_and_stale_news_without_accepting_wrong_issuer(monkeypatch):
+    import akshare as ak
+    from src.services.screening import candidate_context as ctx, snapshot
+
+    now = datetime(2026, 12, 16, 9, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr(ctx, "get_market_now", lambda _: now)
+    monkeypatch.setattr(ak, "stock_news_em", lambda symbol: pd.DataFrame([
+        {"发布时间": "2026-12-08 12:00:00", "新闻标题": "行业增长"},
+        {"发布时间": "2026-12-16 15:00:00", "新闻标题": "盘后新闻"},
+    ]))
+
+    def denied(*a, **kw):
+        raise ctx.requests.HTTPError("403")
+
+    def page(url, timeout):
+        news = "AllNewsStock" in url
+        stamp = "2026-12-16 08:30" if news else "2026-12-15"
+        title = "中标" if news else "立案"
+        html = f"""<title>测试(600036)</title><div id="con02-7"><div class="datelist"><ul>
+        {stamp}&nbsp;<a href="/detail?stockid=600036&amp;id=1">{title}</a></ul></div></div>"""
+        return SimpleNamespace(content=html.encode("gb18030"), raise_for_status=lambda: None)
+
+    monkeypatch.setattr(snapshot, "_eastmoney_get", denied)
+    monkeypatch.setattr(ctx.requests, "get", page)
+    assert ctx.candidate_announcements({"600036", "000975"}) == {"600036": "2026-12-15 新浪 立案"}
+    news = ctx.fetch_stock_news_summary("600036")
+    assert news.startswith("2026-12-16 08:30 新浪 中标") and "行业增长" in news and "盘后新闻" not in news
+
+
+def test_daily_market_does_not_treat_news_as_authoritative_disclosures(monkeypatch):
+    from src.services import daily_pick_market as market
+
+    monkeypatch.setattr(market, "published_reports", lambda *_: pd.DataFrame())
+    monkeypatch.setattr(market, "candidate_announcements", lambda codes: {"000975": "股东会"})
+    monkeypatch.setattr(market, "collect_candidate_context",
+                        lambda *a, **kw: ([{"code": "600036", "news": "中标"}], []))
+    result = market.DailyPickMarket().context({"600036", "000975"}, DAY)
+    assert set(result) == {"000975"} and result["000975"]["announcement"] == "股东会"

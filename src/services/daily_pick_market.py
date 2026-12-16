@@ -12,7 +12,7 @@ import pandas as pd
 from data_provider.tencent_fetcher import TencentFetcher, _to_tencent_symbol
 from data_provider.tushare_fetcher import _TushareHttpClient, _resolve_tushare_http_url
 from src.services.daily_pick_portfolio import INDEX
-from src.services.screening.candidate_context import collect_candidate_context
+from src.services.screening.candidate_context import candidate_announcements, collect_candidate_context
 from src.services.screening.disclosures import published_reports
 from src.services.screening.normalize import safe_text
 from src.services.screening.selection import low_vol_market_down, low_vol_sessions
@@ -122,15 +122,16 @@ class DailyPickMarket:
             return {}
         frame = optional(published_reports, previous, timeout=45)
         reports = {r.code: r for r in frame.itertuples() if r.code in codes} if frame is not None else {}
-        rows, errors = optional(collect_candidate_context, pd.DataFrame({"code": sorted(codes)}),
-                                max_rows=len(codes), providers=["news", "announcement"], timeout=180) or ([], [])
+        notices = optional(candidate_announcements, codes, timeout=150) or {}
+        rows, _ = optional(collect_candidate_context, pd.DataFrame({"code": sorted(codes)}),
+                           max_rows=len(codes), providers=["news"], timeout=180) or ([], [])
+        news = {row["code"]: row["news"] for row in rows if row.get("news")}
+        logger.info("Daily context: candidates=%d news=%d announcements=%d both=%d",
+                    len(codes), len(news), len(notices), len(news.keys() & notices.keys()))
         output = {}
-        for row in rows:
-            code = row["code"]
-            if any(message.startswith(f"{code} announcement:") for message in errors):
-                continue
+        for code, announcement in notices.items():
             report = reports.get(code)
-            output[code] = dict(news=row.get("news", ""), announcement=row.get("announcement", ""),
+            output[code] = dict(news=news.get(code, ""), announcement=announcement,
                                 growth=number(getattr(report, "growth", None)),
                                 industry=safe_text(getattr(report, "sector", "")))
         return output
