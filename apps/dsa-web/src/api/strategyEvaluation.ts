@@ -36,7 +36,22 @@ export type LeaderboardItem = {
     factors: Array<{ factor: string; ic: number; icir: number; days: number }>;
   };
 };
+export type DailyPicksReport = {
+  enabled: boolean; asOf: string; capital: number; pending?: string; pause: string; reduced: boolean;
+  jobs: Record<string, string>; warnings: string[];
+  openingReview?: { indexPct: number; changes: Record<string, number> } | null;
+  curve: Array<{ day: string; nav: number; returnPct: number; dailyPct: number; benchmarkPct: number; drawdownPct: number; verified: boolean }>;
+  regimes: Array<{ regime: string; batches: number; netPct: number }>;
+  batches: Array<{ day: string; warnings: string[]; reason: string; picks: Array<{
+    code: string; name: string; industry: string; score: number; risk: string; strategies: string[]; reason: string;
+    news: string; factors: Record<string, number>; watchLow: number; watchHigh: number; breakout: number;
+    entry?: number; quantity?: number; skip?: string; exit?: { day: string; reason: string; price: number };
+    maxGainPct: number; maxDrawdownPct: number;
+    points: Array<{ day: string; close: number; dailyPct: number; netPct: number; rawPct: number; excessPct: number; halted: boolean }>;
+  }> }>;
+};
 export type EvaluationStatus = {
+  dailyPicksEnabled?: boolean;
   review?: {
     day: string; status: string; issues?: string[]; sources?: string[]; pendingMessages: number;
     counts?: { evaluated: number; pending: number; unable: number; overdue: number };
@@ -47,6 +62,10 @@ export type EvaluationStatus = {
 export type EvaluationRunList = { items: Array<{ runId: string; selectionDate: string; status: string }>; count: number };
 export type EvaluationCohort = 'preopen_previous_close' | 'opening_0945' | 'intraday_1000';
 export const strategyEvaluationApi = {
+  async dailyPicks() {
+    const { data } = await apiClient.get('/api/v1/screening/evaluation/daily-picks');
+    return toCamelCase<DailyPicksReport>(data);
+  },
   async status() { const { data } = await apiClient.get('/api/v1/screening/evaluation/status'); return toCamelCase(data) as EvaluationStatus; },
   async leaderboard(horizon: string, cohort: EvaluationCohort, window = 20) {
     const { data } = await apiClient.get('/api/v1/screening/evaluation/leaderboard', { params: { horizon, cohort, window } });

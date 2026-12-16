@@ -1,0 +1,245 @@
+"""Exercise the Shanghai clock, durable jobs and portfolio without network or a running server."""
+from datetime import date, datetime
+import json
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+
+from src.config import Config
+from src.services.daily_pick_portfolio import INDEX, replay, select, sessions_between
+from src.services.daily_pick_service import DailyPickService, read_events, report
+from src.services.strategy_evaluation_scheduler import StrategyEvaluationScheduler
+from src.services.strategy_evaluation_service import StrategyEvaluationService
+from src.storage import DatabaseManager
+
+DAY = date(2026, 12, 8)
+DAYS = sessions_between(DAY, date(2026, 12, 16))
+
+
+@pytest.fixture()
+def db(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "picks.db"))
+    Config.reset_instance()
+    DatabaseManager.reset_instance()
+    try:
+        yield DatabaseManager.get_instance()
+    finally:
+        DatabaseManager.reset_instance()
+        Config.reset_instance()
+
+
+def bar(price, **values):
+    return {**dict.fromkeys(["open", "high", "low", "close", "previous"], price), **values}
+
+
+def batch(*codes):
+    return dict(picks=[dict(code=c, industry="银行", name=c) for c in codes],
+                capital=100000, fee_bps=15, regime="neutral", reason="")
+
+
+def tape():
+    events = {d: {"close": {"bars": {INDEX: bar(4000, close=4040), "600036": bar(20)}}} for d in DAYS}
+    events[DAY]["publish"] = batch("600036")
+    return events
+
+
+def test_stop_is_t_plus_one_with_gap_and_raw_path_continues_after_exit():
+    events = tape()
+    events[DAY]["close"]["bars"]["600036"] = bar(20, low=18, high=23)
+    events[DAYS[1]]["close"]["bars"]["600036"] = bar(18, high=23)
+    events[DAYS[5]]["close"]["bars"]["600036"] = bar(23)
+    account = replay(events, DAYS[5], 100000)
+    p = account["batches"][0]["picks"][0]
+    assert p["quantity"] == 400
+    assert p["exit"] == {"day": str(DAYS[1]), "price": 18, "reason": "止损"}
+    assert [pt["age"] for pt in p["points"]] == list(range(6))
+    assert p["points"][5]["raw_pct"] == 15 and p["points"][5]["excess_pct"] == 14
+    assert p["points"][5]["net_pct"] < -10 and account["curve"][-1]["nav"] == 99188.6
+    assert "600036" in replay(events, DAYS[4], 100000)["reservations"]
+    assert not account["reservations"]
+
+
+def test_split_dividend_and_blocked_exit_do_not_create_fictitious_losses():
+    events = tape()
+    for d in DAYS[1:]:
+        events[d]["close"]["bars"]["600036"] = bar(9.5)
+    events[DAYS[1]]["close"]["bars"]["600036"].update(split=1, dividend=1)
+    events[DAYS[5]]["close"]["bars"]["600036"].update(locked_down=True)
+    a = replay(events, DAYS[5], 100000)
+    p = a["batches"][0]["picks"][0]
+    assert p["points"][1]["raw_pct"] == 0 and p["exit"] is None
+    assert a["reservations"] == {"600036": "银行"}
+    b = replay(events, DAYS[6], 100000)
+    assert b["batches"][0]["picks"][0]["exit"]["day"] == str(DAYS[6])
+    assert b["curve"][-1]["cash"] == pytest.approx(99988.30)
+
+
+def test_limits_gaps_and_deduplication():
+    events = tape()
+    events[DAY]["close"]["bars"]["600036"]["up_open"] = True
+    a = replay(events, DAY, 100000)
+    assert a["batches"][0]["picks"][0]["skip"] == "涨停开盘" and a["curve"][0]["cash"] == 100000
+    pool = [dict(code=c, industry="银行", score=90) for c in ["600036", "600001", "600002"]]
+    assert [p["code"] for p in select(pool, a)] == ["600001"]
+    del events[DAYS[1]]
+    assert replay(events, DAYS[4], 100000)["pending"] == str(DAYS[1])
+    assert sessions_between(date(2026, 9, 30), date(2026, 10, 8)) == [date(2026, 9, 30), date(2026, 10, 8)]
+
+
+class Quotes:
+    def prepare(self, day, previous):
+        return dict(news=["银行板块"], flows={"600036": 123}, down=False, suspended=[])
+
+    def context(self, codes, previous):
+        return {c: dict(industry="银行", news="业绩增长", announcement="回购") for c in codes}
+
+    def live(self, day, codes):
+        return {c: bar(4000 if c == INDEX else 20) for c in codes}
+
+    def closing(self, day, codes, prior, **kwargs):
+        return dict(bars=self.live(day, codes))
+
+
+def test_scheduler_and_durable_publication_across_restart(db, monkeypatch):
+    from src.services import strategy_evaluation_service as evaluation
+    from src.notification import NotificationChannel
+
+    class SimTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz)
+
+        @classmethod
+        def utcnow(cls):
+            return current.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+
+    monkeypatch.setattr(evaluation, "datetime", SimTime)
+    config = Config(daily_picks_enabled=True)
+    pick = SimpleNamespace(code="600036", name="招商银行", industry="银行", screen_score=95, price=20,
+                           final_score=96, board_heat_score=80, pe_ratio=8)
+    daily = StrategyEvaluationService(db_manager=db, strategy_loader=lambda: ["trend"],
+                                      snapshot_provider=lambda _: pd.DataFrame({"change_pct": [1.2]}),
+                                      screen_runner=lambda *a, **kw: SimpleNamespace(picks=[pick]))
+    sent = []
+
+    def send(content, **kw):
+        assert kw["only_channel"] == NotificationChannel.WECHAT and kw["bypass_digest"]
+        sent.append(content)
+        return True
+
+    def build():
+        service = DailyPickService(config, daily=daily, market=Quotes(), clock=lambda: current,
+                                   notifier=SimpleNamespace(send_with_results=send))
+        return StrategyEvaluationScheduler(config_provider=lambda: config, daily_service=daily,
+                                           task_launcher=lambda task: task(), picks_service=service)
+
+    scheduler = build()
+    monkeypatch.setattr(daily, "save_close", lambda _: True)
+    monkeypatch.setattr("src.services.strategy_outcome_service.StrategyOutcomeService._market_bars",
+                        lambda *a, **kw: pd.DataFrame())
+    for day in DAYS[:6]:
+        for hour, minute in [(8, 45), (9, 0), (9, 15), (9, 30), (15, 15), (16, 30), (17, 30)]:
+            current = datetime(day.year, day.month, day.day, hour, minute, tzinfo=ZoneInfo("Asia/Shanghai"))
+            result = scheduler.tick(current)
+            assert not result["errors"]
+            if (hour, minute) == (9, 0):
+                assert not read_events(db, day).get(day, {}).get("publish")
+            if (hour, minute) == (9, 15):
+                scheduler = build()
+                scheduler.tick(current)
+    data = report(db, DAYS[5], 100000)
+    assert len(data["curve"]) == 6 and all(p["verified"] for p in data["curve"])
+    assert data["batches"][-1]["picks"][0]["exit"]["reason"] == "到期"
+    assert all(not b["picks"] for b in data["batches"][:-1])
+    assert len(sent) == 13 and "招商银行" in sent[0] and "T+5" in sent[-1]
+    assert not any("100000" in text or "股数" in text or "成本" in text for text in sent)
+    assert not data["pending"] and json.dumps(data, allow_nan=False)
+
+
+def test_no_late_publication_or_retry_and_failed_verification_recovers(db):
+    current = datetime(2026, 12, 8, 9, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+    cfg = Config(daily_picks_enabled=True, strategy_evaluation_daily_notify=False)
+    svc = DailyPickService(cfg, market=Quotes(), clock=lambda: current)
+    svc.run(current.replace(hour=9, minute=15))
+    assert not read_events(db, DAY).get(DAY, {}).get("publish")
+    assert svc._job(DAY, "verify", lambda: {"retry": True}) is None
+    assert report(db, DAY, 100000)["jobs"]["verify"] == "failed"
+    assert svc._job(DAY, "verify", lambda: tape()[DAY]["close"])["bars"][INDEX]["open"] == 4000
+    assert svc._job(DAY, "verify", lambda: {})["bars"][INDEX]["open"] == 4000
+
+
+def test_multi_day_limits_and_risk_lock():
+    events = {}
+    for i, day in enumerate(DAYS):
+        codes = [str(600001 + j) for j in range(2 * (i + 1))]
+        signals = batch(*codes[-2:])
+        for p in signals["picks"]:
+            p["industry"] = str(i)
+        bars = {c: bar(10) for c in codes}
+        bars[INDEX] = bar(4000)
+        events[day] = {"publish": signals, "close": {"bars": bars}}
+    a = replay(events, DAYS[5], 100000)
+    assert a["curve"][4]["cash"] >= 20000
+    assert sum(p["quantity"] * 10 for p in a["batches"][-1]["picks"]) <= 100000 / 6
+    for d in DAYS[2:]:
+        for c, b in events[d]["close"]["bars"].items():
+            if c != INDEX:
+                b.update(low=7, close=7, locked_down=True)
+    b = replay(events, DAYS[2], 100000)
+    assert b["pause"] == "组合回撤锁定" and b["reduced"]
+    c = replay(events, DAYS[3], 100000)
+    assert not any(p["quantity"] for p in c["batches"][0]["picks"])
+
+
+def test_decline_or_missing_suspension_data_yields_observation_only():
+    from src.services.daily_pick_selection import shortlist
+
+    for down, suspended in ((True, []), (None, []), (False, None)):
+        result = shortlist({"summary": {"market_regime": "up"}, "status": "completed"},
+                           {"down": down, "suspended": suspended}, {}, {"pause": ""}, Quotes(), DAY)
+        assert not result["picks"] and result["reason"]
+
+
+def test_api_reads_only_published_batches_and_hides_disabled_portfolio(db, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api.deps import get_config_dep, get_database_manager
+    from api.v1.endpoints import screening
+
+    monkeypatch.setattr("src.core.trading_calendar.get_market_now", lambda _: datetime(2026, 12, 8, 9, 15))
+    config = Config(daily_picks_enabled=True)
+    svc = DailyPickService(config)
+    app = FastAPI()
+    app.include_router(screening.router)
+    app.dependency_overrides[get_database_manager] = lambda: db
+    app.dependency_overrides[get_config_dep] = lambda: config
+    client = TestClient(app)
+    svc._job(DAY, "draft", lambda: {"sensitive": "unpublished"})
+    result = client.get("/evaluation/daily-picks").json()
+    assert result["batches"] == [] and "unpublished" not in json.dumps(result)
+    svc._job(DAY, "publish", lambda: batch("600036"))
+    assert client.get("/evaluation/daily-picks").json()["batches"][0]["picks"][0]["points"] == []
+    config.daily_picks_enabled = False
+    assert client.get("/evaluation/daily-picks").json() == {"enabled": False}
+
+
+def test_open_review_deduplicates_each_direction_without_changing_morning(db):
+    cfg = Config(daily_picks_enabled=True)
+    messages = []
+
+    class Moving(Quotes):
+        def live(self, day, codes):
+            result = super().live(day, codes)
+            result["600036"]["close"] = 21.2 if not messages else 19
+            return result
+
+    svc = DailyPickService(cfg, market=Moving(), notifier=SimpleNamespace(
+        send_with_results=lambda text, **kw: messages.append(text) or True))
+    svc._job(DAY, "publish", lambda: batch("600036"))
+    for minute in [45, 46, 47]:
+        svc.run(datetime(2026, 12, 8, 9, minute, tzinfo=ZoneInfo("Asia/Shanghai")))
+    assert len(messages) == 2 and "开盘异动" in messages[0] and "-5.00%" in messages[1]
+    assert report(db, DAY, 100000)["opening_review"]["changes"]["600036"] == 6
+    assert read_events(db, DAY)[DAY]["publish"] == batch("600036")

@@ -204,3 +204,7 @@ P6-D evaluated both without adding dependencies:
 - **GitHub Actions**: only variables explicitly listed in `00-daily-analysis.yml` enter the workflow (`STOCK_GROUP_N` / `EMAIL_GROUP_N` numbered vars are not auto-imported).
 - **Desktop**: shares Web Settings and single-channel testing; remember to save settings explicitly when persisting changes.
 - **Rollback**: restore previous `.env` / export backup or clear the channel's minimal keys and restart (or remove Actions Secrets/Variables).
+
+## Daily paper picks
+
+With `DAILY_PICKS_ENABLED=true`, the existing scheduler sends the 09:15 shortlist and the 16:30 performance report through WeCom when allowed by the alert route and `STRATEGY_EVALUATION_DAILY_NOTIFY`. The final trading session of the week has a 17:30 recap controlled by `STRATEGY_EVALUATION_WEEKLY_NOTIFY`. Times are Shanghai local. These messages bypass the digest and replace separate screening messages. They omit account amounts, quantities, costs and monetary gains or losses. Intraday alerts are deduplicated by event per day for a CSI 300 decline of 1.5%, a monitored stock decline of 3%, or a 5% rise at 09:45. Other position monitoring remains independent.

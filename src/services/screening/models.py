@@ -263,6 +263,7 @@ class ScreenResult:
     created_at: str = field(
         default_factory=lambda: datetime.now().astimezone().isoformat()
     )
+    pause_reason: str = ""
 
 
 @dataclass

@@ -25,6 +25,7 @@ def intraday_capabilities_enabled(config: Any) -> bool:
         getattr(config, "intraday_watch_enabled", False)
         or getattr(config, "intraday_market_monitor_enabled", False)
         or getattr(config, "intraday_screening_enabled", False)
+        or getattr(config, "daily_picks_enabled", False)
         or getattr(config, "strategy_evaluation_enabled", False)
         or getattr(config, "notification_digest_enabled", False)
         or getattr(config, "portfolio_trading_plan_enabled", False)
@@ -124,7 +125,7 @@ class IntradaySessionCoordinator:
         result: Dict[str, Any] = {"executed": [], "phase": "unknown"}
         if not intraday_capabilities_enabled(config):
             return result
-        if getattr(config, "strategy_evaluation_enabled", False):
+        if getattr(config, "strategy_evaluation_enabled", False) or getattr(config, "daily_picks_enabled", False):
             if self._strategy_evaluation_scheduler is None:
                 from src.services.strategy_evaluation_scheduler import StrategyEvaluationScheduler
                 self._strategy_evaluation_scheduler = StrategyEvaluationScheduler(config_provider=self.config_provider)

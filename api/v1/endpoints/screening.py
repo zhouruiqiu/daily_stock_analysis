@@ -127,9 +127,22 @@ def strategy_evaluation_status(config: Config = Depends(get_config_dep), db: Dat
     from src.services.strategy_review_service import latest_review
 
     runs = db.list_strategy_evaluation_runs(limit=1)
-    return {"enabled": bool(config.strategy_evaluation_enabled), "time": config.strategy_evaluation_time,
-            "top_n": config.strategy_evaluation_top_n, "horizons": config.strategy_evaluation_horizons,
+    picks = getattr(config, "daily_picks_enabled", False)
+    return {"enabled": bool(config.strategy_evaluation_enabled or picks), "daily_picks_enabled": picks,
+            "time": "09:00" if picks else config.strategy_evaluation_time,
+            "top_n": 5 if picks else config.strategy_evaluation_top_n,
+            "horizons": sorted(set(config.strategy_evaluation_horizons) | {5}) if picks else config.strategy_evaluation_horizons,
             "latest_run": runs[0] if runs else None, "review": latest_review(db)}
+
+
+@router.get("/evaluation/daily-picks")
+def daily_picks(config: Config = Depends(get_config_dep), db: DatabaseManager = Depends(get_database_manager)) -> Dict[str, Any]:
+    if not getattr(config, "daily_picks_enabled", False):
+        return {"enabled": False}
+    from src.core.trading_calendar import get_market_now
+    from src.services.daily_pick_service import report
+
+    return {"enabled": True, **report(db, get_market_now("cn").date(), config.strategy_evaluation_capital)}
 
 
 @router.get("/evaluation/runs")
@@ -157,6 +170,8 @@ def strategy_evaluation_leaderboard(
     config: Config = Depends(get_config_dep),
 ) -> Dict[str, Any]:
     horizons = config.strategy_evaluation_horizons
+    if getattr(config, "daily_picks_enabled", False):
+        horizons = sorted(set(horizons) | {5})
     return StrategyOutcomeService(
         db_manager=db, cost_bps=config.strategy_evaluation_cost_bps, capital=config.strategy_evaluation_capital,
     ).get_leaderboard(
@@ -174,14 +189,17 @@ def strategy_evaluation_strategy_history(strategy: str, db: DatabaseManager = De
 
 @router.post("/evaluation/run-now")
 def strategy_evaluation_run_now(config: Config = Depends(get_config_dep), db: DatabaseManager = Depends(get_database_manager)) -> Dict[str, Any]:
-    if not config.strategy_evaluation_enabled: raise api_error(409,"strategy_evaluation_disabled","策略评测尚未启用")
+    picks = getattr(config, "daily_picks_enabled", False)
+    if not (config.strategy_evaluation_enabled or picks):
+        raise api_error(409, "strategy_evaluation_disabled", "策略评测尚未启用")
     from src.core.trading_calendar import get_market_now, resolve_historical_daily_bar_date
 
     day = get_market_now("cn").date()
     if resolve_historical_daily_bar_date("cn", day, "premarket") is None:
         raise api_error(409, "strategy_evaluation_not_trading_day", "当前不是可确认的 A 股交易日")
     return StrategyEvaluationService(
-        db_manager=db, top_n=config.strategy_evaluation_top_n, benchmark_code=config.strategy_evaluation_benchmark,
+        db_manager=db, top_n=5 if picks else config.strategy_evaluation_top_n,
+        benchmark_code="000300" if picks else config.strategy_evaluation_benchmark,
     ).run_daily(day)
 
 

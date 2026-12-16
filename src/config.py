@@ -1755,6 +1755,7 @@ class Config:
     intraday_screening_enabled: bool = False
     intraday_screening_times: List[str] = field(default_factory=lambda: ["10:00", "14:00"])
     intraday_screening_max_results: int = 5
+    daily_picks_enabled: bool = False
     strategy_evaluation_enabled: bool = False
     strategy_evaluation_time: str = "09:25"
     strategy_evaluation_top_n: int = 5
@@ -2888,6 +2889,7 @@ class Config:
                 minimum=1,
                 maximum=20,
             ),
+            daily_picks_enabled=parse_env_bool(os.getenv("DAILY_PICKS_ENABLED"), default=False),
             strategy_evaluation_enabled=parse_env_bool(
                 os.getenv('STRATEGY_EVALUATION_ENABLED'), default=False,
             ),

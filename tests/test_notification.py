@@ -220,6 +220,21 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
         self.assertTrue(by_channel["custom"].success)
 
     @mock.patch("src.notification.get_config")
+    def test_single_channel_does_not_copy_to_context_or_other_webhooks(self, mock_get_config):
+        mock_get_config.return_value = _make_config(
+            wechat_webhook_url="https://wechat.example/hook", custom_webhook_urls=["https://example.com/webhook"],
+        )
+        service = NotificationService()
+        with (mock.patch.object(service, "send_to_context") as context,
+              mock.patch.object(service, "send_to_wechat", return_value=True) as wechat,
+              mock.patch.object(service, "send_to_custom") as other):
+            result = service.send_with_results("content", route_type="alert", only_channel=NotificationChannel.WECHAT)
+        self.assertTrue(result.success)
+        wechat.assert_called_once()
+        context.assert_not_called()
+        other.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
     def test_send_with_results_reports_route_no_channel(self, mock_get_config: mock.MagicMock):
         cfg = _make_config(
             custom_webhook_urls=["https://example.com/webhook"],

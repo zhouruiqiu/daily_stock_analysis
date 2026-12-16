@@ -291,13 +291,41 @@ def test_dated_price_rules_share_a_complete_window_and_exclude_future_bars(monke
     assert [p.code for p in screen("vcp_breakout", **options).picks] == ["600004"]
     leaders = screen("sector_rotation", **options).picks
     assert len(leaders) == 1 and leaders[0].code == "600004" and "测试" in leaders[0].reason
-    assert sorted(calls) == ["000300", *codes]
+    assert sorted(calls) == ["000001", "000300", "399001", "399006", *codes]
     options.update(batch_cache={}, daily_history_fetcher=lambda *a, **kw: history(*a, **kw).drop(index=3))
     with pytest.raises(RuntimeError, match="Insufficient daily coverage"):
         screen("vcp_breakout", **options)
     snapshot.attrs["snapshot_mode"] = "realtime"
     with pytest.raises(RuntimeError, match="closing snapshot"):
         screen("vcp_breakout", **options)
+
+
+def test_low_vol_pauses_only_on_completed_market_data(monkeypatch):
+    from datetime import date
+    from src.services.screening import selection
+    from src.services.screening.pipeline import screen
+
+    signal = date(2026, 12, 4)
+    dates = selection.low_vol_sessions(signal)[-3:]
+    frame = pd.DataFrame([dict(code="600001", name="A", price=20, amount=2e8, total_mv=1e10)])
+    frame.attrs.update(snapshot_mode="previous_close", bar_date=signal.isoformat())
+    closes = [100, 99.5, 99, 105]
+
+    def history(code, **kwargs):
+        values = closes if code != "000001" else [100, 101, 102, 103]
+        return pd.DataFrame(dict(date=[*dates, pd.Timestamp("2026-12-07")], open=values, close=values,
+                                 high=values, low=values, volume=100))
+
+    monkeypatch.setattr(selection, "_fetch_daily_sina", history)
+    result = screen(selection.LOW_VOL_RULE, signal_date=signal, snapshot_df=frame, industry_provider="none")
+    assert not result.picks and "暂停新增" in result.pause_reason
+    closes[:] = [100, 101, 99, 105]
+    assert selection.low_vol_market_down(dates)
+    closes[:] = [100, 101, 100.5, 90]
+    assert not selection.low_vol_market_down(dates)
+    closes[2] = float("nan")
+    with pytest.raises(RuntimeError, match="Incomplete market index"):
+        selection.low_vol_market_down(dates)
 
 
 def test_fundamental_rules_require_published_reports_and_matching_prior_profit_guidance(monkeypatch):

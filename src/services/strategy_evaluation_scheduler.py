@@ -34,6 +34,7 @@ class StrategyEvaluationScheduler:
         daily_service: Optional[Any] = None,
         outcome_service: Optional[Any] = None,
         notifier: Optional[Any] = None,
+        picks_service: Optional[Any] = None,
         trading_day_provider: Callable[[Any], bool] = lambda day: is_market_open("cn", day),
         task_launcher: Callable[[Callable[[], None]], None] = _launch_daemon,
     ) -> None:
@@ -41,6 +42,9 @@ class StrategyEvaluationScheduler:
         self.daily_service = daily_service
         self.outcome_service = outcome_service
         self.notifier = notifier
+        self.picks_service = picks_service
+        self._picks_lock = threading.Lock()
+        self._picks_config = None
         self.trading_day_provider = trading_day_provider
         self.task_launcher = task_launcher
         self._claims: set[str] = set()
@@ -78,8 +82,9 @@ class StrategyEvaluationScheduler:
             lines.append("同期指数缺失，本批不参与收益排名。")
         for strategy, picks in (summary.get("strategies") or {}).items():
             codes = "、".join(item.get("stock_code", "") for item in picks)
+            pause = (summary.get("pauses") or {}).get(strategy)
             label = "（开盘后完成，不排名）" if late_preopen(result, strategy) else ""
-            lines.append(f"{names.get(strategy, strategy)}{label}：{codes or '无符合条件的标的'}")
+            lines.append(f"{names.get(strategy, strategy)}{label}：{pause or codes or '无符合条件的标的'}")
         return "\n".join(lines)
 
     def _is_last_trading_day_of_week(self, current_date: Any) -> bool:
@@ -92,12 +97,14 @@ class StrategyEvaluationScheduler:
     def _run_cohort(self, day: Any, cohort: str, config: Any, errors: list[str]) -> None:
         try:
             service = self.daily_service or StrategyEvaluationService(
-                top_n=config.strategy_evaluation_top_n,
-                benchmark_code=config.strategy_evaluation_benchmark,
+                top_n=5 if getattr(config, "daily_picks_enabled", False) else config.strategy_evaluation_top_n,
+                benchmark_code="000300" if getattr(config, "daily_picks_enabled", False) else config.strategy_evaluation_benchmark,
             )
             result = service.run_cohort(day, cohort)
             notification = (result.get("summary") or {}).get("notification") or {}
-            if getattr(config, "strategy_evaluation_daily_notify", True) and notification.get("status") not in {"queued", "sent"}:
+            if (not getattr(config, "daily_picks_enabled", False)
+                    and getattr(config, "strategy_evaluation_daily_notify", True)
+                    and notification.get("status") not in {"queued", "sent"}):
                 notification_error = ""
                 queued = False
                 try:
@@ -145,10 +152,13 @@ class StrategyEvaluationScheduler:
                     saved = False
                     logger.warning("Closing snapshot unavailable: %s", type(exc).__name__)
             horizons = list(getattr(config, "strategy_evaluation_horizons", None) or [1, 3, 5])
+            picks_mode = getattr(config, "daily_picks_enabled", False)
+            if picks_mode:
+                horizons = sorted(set(horizons) | {5})
             counts = service.run_due(day, horizons=horizons)
             weekly = self._is_last_trading_day_of_week(day)
-            weekly_push = weekly and getattr(config, "strategy_evaluation_weekly_notify", True)
-            daily_push = getattr(config, "strategy_evaluation_daily_notify", True)
+            weekly_push = not picks_mode and weekly and getattr(config, "strategy_evaluation_weekly_notify", True)
+            daily_push = not picks_mode and getattr(config, "strategy_evaluation_daily_notify", True)
             report = {}
             lines = []
             if db is not None:
@@ -202,6 +212,23 @@ class StrategyEvaluationScheduler:
                 finish_review(db, day, {"issues": ["收盘评测或复盘失败"]}, status="failed")
                 self._retry_after = datetime.now(ZoneInfo("Asia/Shanghai")) + timedelta(minutes=15)
 
+    def _run_picks(self, current, config, errors):
+        if not self._picks_lock.acquire(blocking=False):
+            return
+        try:
+            if self.picks_service is None or (self._picks_config is not None and self._picks_config is not config):
+                from src.services.daily_pick_service import DailyPickService
+
+                self.picks_service = DailyPickService(config, daily=self.daily_service, outcome=self.outcome_service,
+                                                     notifier=self.notifier)
+                self._picks_config = config
+            self.picks_service.run(current)
+        except Exception as exc:
+            logger.warning("Daily picks failed: %s", type(exc).__name__)
+            errors.append("daily_picks")
+        finally:
+            self._picks_lock.release()
+
     def tick(self, now: Optional[datetime] = None) -> dict[str, Any]:
         zone = ZoneInfo("Asia/Shanghai")
         current = now or datetime.now(zone)
@@ -212,15 +239,31 @@ class StrategyEvaluationScheduler:
         config = self.config_provider()
         executed: list[str] = []
         errors: list[str] = []
-        if not getattr(config, "strategy_evaluation_enabled", False):
+        picks_mode = getattr(config, "daily_picks_enabled", False)
+        if not picks_mode and not getattr(config, "strategy_evaluation_enabled", False):
             return {"executed": executed, "errors": errors}
+        if picks_mode:
+            from src.core.trading_calendar import resolve_historical_daily_bar_date
+
+            if resolve_historical_daily_bar_date("cn", current.date(), "premarket") is None:
+                return {"executed": executed, "errors": errors}
         if not self.trading_day_provider(current.date()):
             return {"executed": executed, "errors": errors}
 
         time_text = current.strftime("%H:%M")
         self._claims = {key for key in self._claims if key.startswith(f"{current.date()}:")}
         configured_preopen = str(getattr(config, "strategy_evaluation_time", "09:25"))
+        if picks_mode:
+            key = f"{current.date()}:{time_text}:daily_picks"
+            due = ("08:45" <= time_text <= "11:30" or "13:00" <= time_text < "15:00"
+                   or ("15:15" <= time_text < "19:00" and current.minute % 5 == 0))
+            if due and key not in self._claims:
+                self._claims.add(key)
+                self.task_launcher(lambda: self._run_picks(current, config, errors))
+                executed.append("daily_picks_queued")
         for slot, cohort in COHORT_SCHEDULE.items():
+            if picks_mode and cohort == "preopen_previous_close":
+                continue
             scheduled = configured_preopen if cohort == "preopen_previous_close" else slot
             # Only previous-close inputs can be replayed. Never reconstruct a missed live signal.
             catch_up = cohort == "preopen_previous_close" and scheduled < time_text < "09:30"
@@ -236,8 +279,8 @@ class StrategyEvaluationScheduler:
                 )
                 executed.append(f"{cohort}_queued")
 
-        if "15:10" <= time_text < "18:00":
-            key = f"{current.date()}:15:10:outcomes"
+        if ("15:15" if picks_mode else "15:10") <= time_text < "18:00":
+            key = f"{current.date()}:outcomes"
             if self._retry_after is not None and current >= self._retry_after:
                 self._retry_after = None
                 self._claims.discard(key)

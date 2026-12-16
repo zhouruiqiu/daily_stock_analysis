@@ -152,7 +152,7 @@ class IntradayMarketMonitor:
         self._samples = self._samples[-3:]
 
         previous = self.current_state
-        state, changes = self._classify(daily_changes)
+        state, changes = self.classify([sample.values for sample in self._samples], daily_changes)
         # Missing quotes cannot confirm that a previous downtrend has ended.
         if len(changes) < 2 and previous == MarketTrendState.SUSTAINED_DOWN:
             state = previous
@@ -169,37 +169,39 @@ class IntradayMarketMonitor:
             self._notify_transition(previous, snapshot)
         return snapshot
 
-    def _classify(
+    def classify(
         self,
+        samples: List[Dict[str, float]],
         daily_changes: Dict[str, float],
     ) -> tuple[MarketTrendState, Dict[str, float]]:
+        """Classify three consecutive observations without updating the live monitor."""
         daily_falling = sum(
             value <= -self.drop_alert_pct
             for value in daily_changes.values()
         )
         if daily_falling >= 2:
             return MarketTrendState.SUSTAINED_DOWN, daily_changes
-        if len(self._samples) < 3:
+        if len(samples) < 3:
             return MarketTrendState.NEUTRAL, {}
-        first, middle, last = self._samples
-        common = set(first.values) & set(middle.values) & set(last.values)
+        first, middle, last = samples[-3:]
+        common = first.keys() & middle.keys() & last.keys()
         if len(common) < 2:
             return MarketTrendState.NEUTRAL, {}
 
         changes = {
-            name: (last.values[name] / first.values[name] - 1.0) * 100.0
+            name: (last[name] / first[name] - 1.0) * 100.0
             for name in common
-            if first.values[name] > 0
+            if first[name] > 0
         }
         if len(changes) < 2:
             return MarketTrendState.NEUTRAL, changes
 
         rising = sum(
-            first.values[name] < middle.values[name] < last.values[name]
+            first[name] < middle[name] < last[name]
             for name in changes
         )
         falling = sum(
-            first.values[name] > middle.values[name] > last.values[name]
+            first[name] > middle[name] > last[name]
             for name in changes
         )
         middle_change = median(changes.values())

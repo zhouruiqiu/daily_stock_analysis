@@ -2,13 +2,14 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import StrategyLeaderboardPage from '../StrategyLeaderboardPage';
 
-const { status, leaderboard } = vi.hoisted(() => ({
+const { status, leaderboard, dailyPicks } = vi.hoisted(() => ({
   status: vi.fn(),
+  dailyPicks: vi.fn(),
   leaderboard: vi.fn(),
 }));
 
 vi.mock('../../api/strategyEvaluation', () => ({
-  strategyEvaluationApi: { status, leaderboard },
+  strategyEvaluationApi: { status, leaderboard, dailyPicks },
 }));
 
 beforeEach(() => {
@@ -63,4 +64,24 @@ it('uses enabled horizons and presents the cash replay separately', async () => 
   fireEvent.click(screen.getByRole('button', { name: '模拟资金榜' }));
   expect(await screen.findByText('101,000.00')).toBeInTheDocument();
   expect(screen.getByText('7 / 2')).toBeInTheDocument();
+});
+
+it('keeps T+5 holding and simulated exit returns distinct on the daily panel', async () => {
+  status.mockResolvedValue({ enabled: true, dailyPicksEnabled: true });
+  dailyPicks.mockResolvedValue({
+    enabled: true, asOf: '2026-12-15', capital: 100000, warnings: [], jobs: {}, curve: [], regimes: [],
+    batches: [{ day: '2026-12-08', warnings: [], picks: [{
+      code: '600036', name: '招商银行', score: 80, strategies: ['趋势'], news: '公告', reason: '筛选结果',
+      points: Array.from({ length: 6 }, (_, i) => ({
+        day: String(i), rawPct: i * 2, netPct: i ? -5.15 : 0, excessPct: i, dailyPct: 0,
+      })),
+      exit: { day: '2026-12-09', reason: '止损', price: 19 },
+    }] }],
+  });
+  render(<StrategyLeaderboardPage />);
+  expect(await screen.findByText('每日模拟推荐')).toBeInTheDocument();
+  expect(screen.getByText('今日尚无发布记录')).toBeInTheDocument();
+  expect(screen.getByRole('columnheader', { name: 'T+5' })).toBeInTheDocument();
+  expect(screen.getByText('+10.00%')).toBeInTheDocument();
+  expect(screen.getAllByText('-5.15%')).toHaveLength(5);
 });

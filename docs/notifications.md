@@ -428,3 +428,7 @@ Secret 适合 token、password、webhook URL 等敏感项；Variable 适合 `WEC
 - **失败兜底**：聚合缓冲自身出错时 fail-open，原通知按普通路径立即发送。
 - **适用范围**：仅拦截 `route_type=alert` 的静态渠道推送；`report` 路由（分析报告）、机器人会话回执不受影响。
 - 调度依赖 `main.py --schedule` / `--intraday-watch-only` 的墙上时钟循环；时点匹配同一分钟内幂等（claim 一次）。
+
+## 每日模拟推荐
+
+开启 `DAILY_PICKS_ENABLED=true` 后，选股消息只使用已配置且允许 `alert` 的企业微信渠道，直接发送，不再逐策略推送或重复进入合并简报。持仓盯盘等独立通知保持原设置。每日 09:15 推荐、16:30 收益复盘沿用 `STRATEGY_EVALUATION_DAILY_NOTIFY`，每周最后一个交易日 17:30 周报沿用 `STRATEGY_EVALUATION_WEEKLY_NOTIFY`。盘中沪深 300 跌幅达到 1.5%、关注股跌幅达到 3% 或 09:45 涨幅达到 5% 时单独提醒，同一事件每日一次。早报仅含公开行情参考位，复盘只列收益率，不发送账户金额、股数、成本或盈亏金额。推送失败会在对应时间窗口内重试。

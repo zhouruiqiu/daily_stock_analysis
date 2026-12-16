@@ -3113,6 +3113,7 @@ class NotificationService(
         structured_payload: Optional[Dict[str, Any]] = None,
         bypass_digest: bool = False,
         viewmodel: Optional[Any] = None,
+        only_channel: Optional[NotificationChannel] = None,
     ) -> NotificationDispatchResult:
         """
         Send a notification and return per-channel diagnostics.
@@ -3135,11 +3136,14 @@ class NotificationService(
             cooldown_key: 可选冷却 key；未设置时使用路由/级别默认 key
             structured_payload: 可选的个股或市场结构化结果，仅用于图片模板精确填充
             bypass_digest: 实时通知直接送达，不改变 severity 或绕过其他降噪规则
+            only_channel: 限定已配置路由内的单一静态渠道，跳过交互上下文
 
         Returns:
             Structured dispatch diagnostics.
         """
-        if viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_context):
+        if only_channel is not None:
+            context_success = False
+        elif viewmodel is not None and self._supports_viewmodel_kwarg(self.send_to_context):
             context_success = self.send_to_context(content, viewmodel=viewmodel)
         else:
             context_success = self.send_to_context(content)
@@ -3186,6 +3190,8 @@ class NotificationService(
             )
 
         target_channels = self.get_channels_for_route(route_type)
+        if only_channel is not None:
+            target_channels = [channel for channel in target_channels if channel == only_channel]
         if not target_channels:
             if context_success:
                 logger.info("Sent via message context channel (no other channels after routing)")

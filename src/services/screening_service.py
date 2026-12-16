@@ -1242,6 +1242,7 @@ class ScreeningService:
                 market,
                 max_results,
                 self.config,
+                evaluation_db=self.db_manager,
                 selection_seed=selection_seed,
                 progress_callback=progress_callback,
                 candidate_context_cache=candidate_context_cache,
@@ -1804,6 +1805,7 @@ def _call_screening_screen(
     max_results: int,
     config: Config,
     *,
+    evaluation_db: Optional[DatabaseManager] = None,
     selection_seed: str = "",
     progress_callback: Callable[[int, str], None] | None = None,
     candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -1819,6 +1821,7 @@ def _call_screening_screen(
             candidate_context_cache=candidate_context_cache,
         )
 
+        from src.services.screening.selection import LOW_VOL_RULE
         from src.services.screening.strategy import load_all_strategies
 
         # Use the same cached daily universe as the scheduled batch for rule-based selections.
@@ -1837,6 +1840,7 @@ def _call_screening_screen(
                 config=pipeline_config,
                 progress_callback=progress_callback,
                 daily_history_fetcher=daily_history_fetcher,
+                **({"evaluation_db": evaluation_db} if strategy == LOW_VOL_RULE else {}),
             )
 
 

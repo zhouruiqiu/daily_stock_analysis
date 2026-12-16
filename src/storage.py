@@ -404,6 +404,17 @@ class PortfolioRiskState(Base):
     created_at = Column(DateTime, default=utc_naive_now, nullable=False)
 
 
+class DailyPickEvent(Base):
+    """Recoverable jobs and frozen inputs for the daily model portfolio."""
+
+    __tablename__ = "daily_pick_events"
+    day = Column(Date, primary_key=True)
+    kind = Column(String(32), primary_key=True)
+    status = Column(String(16), nullable=False)
+    payload = Column(Text, nullable=False, default="{}")
+    updated_at = Column(DateTime, nullable=False, default=utc_naive_now, onupdate=utc_naive_now)
+
+
 class StrategyDailyReview(Base):
     """One recoverable post-close assessment per Shanghai trading day."""
 
@@ -3183,10 +3194,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 "created_at": row.created_at,
             } for row in rows]
 
-    def list_strategy_evaluation_runs(self, *, limit: int = 30) -> List[Dict[str, Any]]:
+    def list_strategy_evaluation_runs(
+        self, *, limit: int = 30, selection_dates: Optional[List[date]] = None,
+    ) -> List[Dict[str, Any]]:
         with self.get_session() as session:
+            statement = select(StrategyEvaluationRun)
+            if selection_dates is not None:
+                statement = statement.where(StrategyEvaluationRun.selection_date.in_(selection_dates))
             rows = session.execute(
-                select(StrategyEvaluationRun)
+                statement
                 .order_by(desc(StrategyEvaluationRun.selection_date), desc(StrategyEvaluationRun.id))
                 .limit(max(1, min(int(limit), 365)))
             ).scalars().all()

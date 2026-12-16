@@ -47,6 +47,22 @@ def strategy_display_names() -> dict[str, str]:
             for name, strategy in load_all_strategies(Config.from_env().strategies_dir).items()}
 
 
+def low_vol_reservations(db: DatabaseManager, sessions: list[date]) -> dict[str, str]:
+    """A scheduled signal reserves a slot until the close of its fifth following session."""
+    from src.services.screening.selection import LOW_VOL_RULE
+
+    active = {}
+    for run in db.list_strategy_evaluation_runs(selection_dates=sessions):
+        summary = run["summary"]
+        if (run["status"] not in {"completed", "partial"} or run["market"] != "cn"
+                or summary.get("cohort") != "preopen_previous_close"
+                or LOW_VOL_RULE in (summary.get("failures") or {}) or late_preopen(run, LOW_VOL_RULE)):
+            continue
+        for pick in (summary.get("strategies") or {}).get(LOW_VOL_RULE, []):
+            active.setdefault(pick["stock_code"], pick.get("industry") or "")
+    return active
+
+
 class StrategyEvaluationService:
     def __init__(
         self,
@@ -147,23 +163,28 @@ class StrategyEvaluationService:
             return self.snapshot_provider(selection_date, cohort=cohort)
         return self.snapshot_provider(selection_date)
 
-    @staticmethod
-    def _screen(strategy: str, **kwargs):
+    def _screen(self, strategy: str, **kwargs):
         from src.services.screening.config import Config
         from src.services.screening.pipeline import screen
 
-        return screen(strategy, config=Config.from_env(), **kwargs)
+        return screen(strategy, config=Config.from_env(), evaluation_db=self.db, **kwargs)
 
     @staticmethod
     def _pick_payload(item: Any, rank: int, strategy_version: str, weights: dict) -> dict[str, Any]:
         return {
             "stock_code": str(getattr(item, "code", "")),
             "stock_name": str(getattr(item, "name", "") or ""),
+            "industry": str(getattr(item, "industry", "") or ""),
             "rank": rank,
             "screen_score": getattr(item, "screen_score", None),
             "final_score": getattr(item, "final_score", None),
             "strategy_version": strategy_version,
             "auction_price": getattr(item, "price", None),
+            "risk_level": getattr(item, "risk_level", ""),
+            "ranking_reason": getattr(item, "ranking_reason", ""),
+            "board_heat_score": getattr(item, "board_heat_score", None),
+            "pe_ratio": getattr(item, "pe_ratio", None),
+            "pb_ratio": getattr(item, "pb_ratio", None),
             "factor_scores": dict(getattr(item, "factor_scores", None) or {}),
             "factor_weights": weights,
         }
@@ -216,6 +237,7 @@ class StrategyEvaluationService:
 
         results = dict(prior.get("strategies") or {})
         coverage = dict(prior.get("coverage") or {})
+        pauses = dict(prior.get("pauses") or {})
         completed_by_strategy = dict(prior.get("completed_by_strategy") or {})
         if existing and existing.get("completed_at"):
             for name in results:
@@ -276,6 +298,8 @@ class StrategyEvaluationService:
                     **options,
                 )
                 total = getattr(raw, "daily_requested_count", 0)
+                if getattr(raw, "pause_reason", ""):
+                    pauses[strategy] = raw.pause_reason
                 if total:
                     coverage[strategy] = {"valid": raw.daily_enrich_count, "total": total}
                 version = str(getattr(raw, "strategy_version", "") or "")
@@ -309,7 +333,7 @@ class StrategyEvaluationService:
             "snapshot_mode": "previous_close" if cohort == "preopen_previous_close" else "realtime",
             "summary": {
                 "cohort": cohort, "strategies": results, "failures": failures,
-                "market_regime": regime,
+                "market_regime": regime, "pauses": pauses,
                 "coverage": coverage, "completed_by_strategy": completed_by_strategy,
                 "snapshot_source": attrs.get("snapshot_source") or prior.get("snapshot_source"),
                 "benchmark_entry": attrs.get("benchmark_entry"),

@@ -9,7 +9,7 @@ import math
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import pandas as pd
 
@@ -44,9 +44,13 @@ from src.services.screening.scorer import (
     factor_score_columns,
     normalized_factor_weights,
 )
+from src.services.screening.selection import LOW_VOL_RULE
 from src.services.screening.selection_variant import apply_seeded_selection_variant
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
 from src.services.screening.strategy import load_all_strategies
+
+if TYPE_CHECKING:
+    from src.storage import DatabaseManager
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +100,7 @@ def screen(
     daily_history_fetcher: Callable[..., pd.DataFrame] | None = None,
     snapshot_df: pd.DataFrame | None = None,
     signal_date: date | None = None,
+    evaluation_db: "DatabaseManager | None" = None,
     batch_cache: dict | None = None,
     allow_snapshot_mode_override: bool = False,
 ) -> ScreenResult:
@@ -127,6 +132,7 @@ def screen(
         context: Optional host runtime context. DSA may provide LLM settings and
             callable data providers under context["dsa"].
         config: Runtime config. Defaults to Config.from_env().
+        evaluation_db: Scheduled selections used to reserve low-volatility positions.
         daily_history_fetcher: Optional request-scoped daily-history provider.
             It is tried in place of the bundled fetcher without global patching.
 
@@ -163,7 +169,7 @@ def screen(
             progress_callback=progress_callback,
             daily_history_fetcher=daily_history_fetcher,
             snapshot_df=snapshot_df,
-            signal_date=signal_date, batch_cache=batch_cache,
+            signal_date=signal_date, batch_cache=batch_cache, evaluation_db=evaluation_db,
             allow_snapshot_mode_override=allow_snapshot_mode_override,
         )
 
@@ -196,6 +202,7 @@ def _screen_with_config(
     daily_history_fetcher: Callable[..., pd.DataFrame] | None = None,
     snapshot_df: pd.DataFrame | None = None,
     signal_date: date | None = None,
+    evaluation_db: "DatabaseManager | None" = None,
     batch_cache: dict | None = None,
     allow_snapshot_mode_override: bool = False,
 ) -> ScreenResult:
@@ -237,6 +244,8 @@ def _screen_with_config(
     # 2. Fetch snapshot
     _emit_progress(progress_callback, 25, "正在读取全市场快照")
     rule = screening.selection_rule
+    low_vol = rule == LOW_VOL_RULE
+    pause_reason = ""
     if rule:
         from src.core.trading_calendar import get_effective_trading_date
         from src.services.screening.selection import closing_snapshot, etf_candidates
@@ -279,7 +288,7 @@ def _screen_with_config(
         else config.industry_provider
     )
     effective_industry_provider = str(effective_industry_provider or "none").strip().lower()
-    if (not rule or rule == "sector_rotation") and (
+    if (not rule or rule == "sector_rotation" or low_vol) and (
         effective_industry_map_files or effective_industry_provider not in {"", "none", "off", "false"}
     ):
         snapshot_df, industry_notes = enrich_industry_concepts(
@@ -325,6 +334,14 @@ def _screen_with_config(
 
     rule_daily_count = 0
     daily_requested_count = 0
+    if low_vol and not df.empty:
+        from src.services.screening.selection import low_vol_market_down, low_vol_sessions
+
+        sessions = low_vol_sessions(signal_date)
+        if low_vol_market_down(sessions):
+            pause_reason = "主要指数持续下跌或大幅下跌，暂停新增仓位"
+            df = df.iloc[:0]
+
     if rule:
         from src.services.screening.selection import rank_candidates
 
@@ -346,7 +363,8 @@ def _screen_with_config(
             snapshot_count=snapshot_count,
             after_filter_count=0,
             run_id=run_id,
-            degradation=[*degradation, "No candidates after hard filter"],
+            pause_reason=pause_reason,
+            degradation=[*degradation, pause_reason or "No candidates after hard filter"],
             snapshot_source=snapshot_source,
             source_errors=source_errors,
             strategy_version=strat.version,
@@ -474,7 +492,24 @@ def _screen_with_config(
         config.llm_max_candidates,
         len(df),
     )
-    df_top = df.head(top_k)
+    # The first eligible replacement may be beyond the usual LLM shortlist.
+    if low_vol:
+        from src.services.screening.selection import low_vol_industries
+        from src.services.strategy_evaluation_service import low_vol_reservations
+
+        if evaluation_db is None:
+            active = {}
+            degradation.append("未接入评测历史，仅校验本批次的重复股票和行业上限")
+        else:
+            active = low_vol_reservations(evaluation_db, list(sessions.date))
+        industries, active = low_vol_industries(snapshot_df, active, signal_date)
+        df_top = df.assign(industry=df.code.map(industries).fillna(""))
+        if not df_top.industry.ne("").any():
+            raise RuntimeError("Missing industry classifications for low-volatility candidates")
+        if df_top.industry.eq("").any():
+            degradation.append("部分候选缺少行业信息，已排除")
+    else:
+        df_top = df.head(top_k)
 
     # 6. Build Pick list
     picks = _df_to_picks(df_top)
@@ -659,6 +694,15 @@ def _screen_with_config(
         )
         degradation.extend(post_degradation)
 
+    if low_vol:
+        from src.services.screening.selection import limit_low_vol_picks
+
+        eligible = limit_low_vol_picks(picks, active, output_count)
+        if picks and not eligible:
+            pause_reason = "候选均受持有期或行业限制，暂停新增仓位"
+            degradation.append(pause_reason)
+        picks = eligible
+
     # Apply selection variant after post-analyzers to ensure rotation respects
     # final_score adjustments made by L3 analyzers (e.g. scorecard/dsa).
     selection_variant = apply_seeded_selection_variant(
@@ -695,6 +739,7 @@ def _screen_with_config(
         llm_attempted_models=llm_attempted_models,
         llm_failure_reason=llm_failure_reason,
         ranking_mode="llm" if llm_ranked else "factor",
+        pause_reason=pause_reason,
         degradation=degradation,
         snapshot_source=snapshot_source,
         source_errors=source_errors,

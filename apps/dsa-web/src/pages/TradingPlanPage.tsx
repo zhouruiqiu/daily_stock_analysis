@@ -1,3 +1,4 @@
+import DailyPicksPanel from '../components/DailyPicksPanel';
 import { useEffect, useState } from 'react';
 import { portfolioApi } from '../api/portfolio';
 import type { PortfolioTradingPlanResponse } from '../types/portfolio';
@@ -13,6 +14,10 @@ const riskLabel: Record<string, string> = {
 };
 
 export default function TradingPlanPage() {
+  return <><div className="mx-auto max-w-7xl px-4 pt-4 sm:px-6"><DailyPicksPanel compact /></div><PersonalPlan /></>;
+}
+
+function PersonalPlan() {
   const [plan, setPlan] = useState<PortfolioTradingPlanResponse | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {

@@ -2,8 +2,8 @@
 # Licensed under Apache-2.0 and modified for daily_stock_analysis.
 name: low_vol_relative_strength
 display_name: 低波相对强势
-description: 在流动性主板股中选择近20日波动最低30%、站上MA20且跑赢沪深300的股票，按超额排序
-version: "1.0"
+description: 近20日波动最低30%、站上MA20且跑赢沪深300。大盘持续下跌时暂停新增，T+5期间不重复选股，每个行业最多两只。
+version: "1.1"
 category: trend
 tags: [low_vol_relative_strength, experimental]
 analysis_skills: [momentum_quality]

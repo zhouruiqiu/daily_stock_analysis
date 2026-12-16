@@ -4,6 +4,10 @@ import TradingPlanPage from '../TradingPlanPage';
 
 const { getTradingPlan } = vi.hoisted(() => ({ getTradingPlan: vi.fn() }));
 
+vi.mock('../../api/strategyEvaluation', () => ({
+  strategyEvaluationApi: { dailyPicks: async () => ({ enabled: false }) },
+}));
+
 vi.mock('../../api/portfolio', () => ({ portfolioApi: { getTradingPlan } }));
 
 beforeEach(() => {

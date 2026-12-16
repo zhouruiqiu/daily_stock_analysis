@@ -1,5 +1,6 @@
 """Deterministic screening rules using the latest completed CN session."""
 
+from collections import Counter
 from datetime import date, timedelta
 import math
 
@@ -7,14 +8,16 @@ import pandas as pd
 
 from src.core.trading_calendar import get_trading_dates
 from src.services.screening import snapshot
+from src.services.screening.config import _has_tushare_token, get_screening_env, screening_runtime_env
 from src.services.screening.daily import _fetch_daily_sina, aligned_history, enrich_daily_features
 from src.services.screening.disclosures import earnings_candidates, published_reports
-from src.services.screening.normalize import normalize_code
+from src.services.screening.models import Pick
+from src.services.screening.normalize import normalize_code, safe_text
 from src.services.screening.scorer import factor_score_columns
-from src.services.screening.config import _has_tushare_token, get_screening_env, screening_runtime_env
 
+LOW_VOL_RULE = "low_vol_relative_strength"
 RULE_REQUIREMENTS = {
-    "low_vol_relative_strength": ("snapshot", "daily_k", "benchmark"),
+    LOW_VOL_RULE: ("snapshot", "daily_k", "benchmark", "industry_context"),
     "sector_rotation": ("snapshot", "daily_k", "benchmark", "industry_context"),
     "vcp_breakout": ("snapshot", "daily_k"),
     "peg_growth": ("snapshot", "financial_report"),
@@ -22,6 +25,8 @@ RULE_REQUIREMENTS = {
     "etf_rotation": ("daily_k", "etf_pool"),
 }
 _MAIN_BOARD = ("600", "601", "603", "605", "000", "001", "002", "003")
+LOW_VOL_HOLD_DAYS = 5
+_MARKET_INDICES = ("000001", "399001", "399006")
 
 
 def closing_snapshot(session: date, required: list[str]) -> pd.DataFrame:
@@ -109,6 +114,78 @@ def _relative_strength(frame, sessions, cache):
         index = aligned_history(bars, sessions)
         cache[key] = (index.close.iloc[-1] / index.close.iloc[-21] - 1) * 100
     frame["excess"] = frame.return_20d - cache[key]
+
+
+def low_vol_market_down(sessions: pd.DatetimeIndex) -> bool:
+    """Use only completed sessions. A pre-open signal cannot use today's intraday trend."""
+    from src.config import get_config
+    from src.services.intraday_market_monitor import IntradayMarketMonitor, MarketTrendState
+
+    config = get_config()
+    monitor = IntradayMarketMonitor(
+        threshold_pct=config.intraday_market_trend_threshold_pct,
+        drop_alert_pct=config.intraday_market_drop_alert_pct,
+        notifications_enabled=False,
+    )
+    samples = [{}, {}, {}]
+    for code in _MARKET_INDICES:
+        bars = _fetch_daily_sina(code, lookback_days=120, is_index=True)
+        try:
+            closes = aligned_history(bars, sessions[-3:]).close
+        except ValueError as exc:
+            raise RuntimeError(f"Incomplete market index history for {code}") from exc
+        for sample, close in zip(samples, closes):
+            sample[code] = float(close)
+    changes = {code: (samples[-1][code] / samples[-2][code] - 1) * 100 for code in _MARKET_INDICES}
+    state, _ = monitor.classify(samples, changes)
+    return state == MarketTrendState.SUSTAINED_DOWN
+
+
+def low_vol_sessions(session: date) -> pd.DatetimeIndex:
+    days = get_trading_dates("cn", session - timedelta(days=30), session)
+    if days is None or len(days) < LOW_VOL_HOLD_DAYS or days[-1].date() != session:
+        raise RuntimeError("Cannot determine the active low-volatility trading sessions")
+    return days[-LOW_VOL_HOLD_DAYS:]
+
+
+def industry_key(label: str) -> str:
+    """Use industry labels, not broad theme matches such as 白酒 inside 非白酒."""
+    label = safe_text(label).removesuffix("Ⅱ").strip()
+    if label in {"-", "--", "未知", "未分类"}:
+        return ""
+    return "银行" if label.endswith("银行") else label
+
+
+def limit_low_vol_picks(picks: list[Pick], active: dict[str, str], limit: int) -> list[Pick]:
+    """Reserve both industry slots and stock codes through the T+5 closing sale."""
+    counts = Counter(industry_key(label) for label in active.values())
+    retained = []
+    seen = set(active)
+    for pick in picks:
+        sector = industry_key(pick.industry)
+        if not sector or pick.code in seen or counts[sector] >= 2:
+            continue
+        seen.add(pick.code)
+        counts[sector] += 1
+        retained.append(pick)
+        if len(retained) >= limit:
+            break
+    return retained
+
+
+def low_vol_industries(
+    frame: pd.DataFrame, active: dict[str, str], session: date,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Use current classifications for old signals that predate industry snapshots."""
+    labels = frame.get("industry", pd.Series("", index=frame.index)).map(industry_key)
+    mapping = dict(zip(frame.code.map(normalize_code), labels))
+    if not labels.ne("").any() or any(not (mapping.get(code) or label) for code, label in active.items()):
+        reported = published_reports(session).set_index("code").sector.map(industry_key)
+        mapping.update({code: label for code, label in reported.items() if not mapping.get(code)})
+    reserved = {code: mapping.get(code) or industry_key(label) for code, label in active.items()}
+    if not all(reserved.values()):
+        raise RuntimeError("Missing industry for a prior low-volatility selection")
+    return mapping, reserved
 
 
 def _sector_leaders(frame: pd.DataFrame, session: date) -> pd.DataFrame:

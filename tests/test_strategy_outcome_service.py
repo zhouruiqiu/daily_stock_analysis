@@ -36,6 +36,9 @@ def test_outcome_uses_same_day_open_future_close_and_benchmark():
     assert five["stock_return_pct"]==50.0
     assert five["benchmark_return_pct"]==5.0
     assert five["excess_return_pct"]==45.0
+    service = StrategyOutcomeService(db_manager=db, trade_days_provider=lambda start, count: days[:count])
+    assert service.get_leaderboard("5d", as_of_date=days[4])["items"][0]["complete_days"] == 0
+    assert service.get_leaderboard("5d", as_of_date=days[5])["items"][0]["complete_days"] == 1
 
 
 def test_leaderboard_waits_for_five_complete_days():

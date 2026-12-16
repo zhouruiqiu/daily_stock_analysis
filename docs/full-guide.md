@@ -1739,7 +1739,11 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 
 ## 策略排行榜与交易计划
 
+可选的[每日模拟推荐](screening-engine.md#每日模拟推荐)通过 `DAILY_PICKS_ENABLED=true` 启用，默认关闭。它使用同一个调度器，接管全策略评测时间和选股推送。交易日 09:15 发布最多三只，16:30 汇总过去各批次 T+0 至 T+5 表现，每周最后一个交易日 17:30 汇总。策略排行榜和交易计划共享同一模拟账户，不读写真实持仓。
+
 运行调度器并启用 `STRATEGY_EVALUATION_ENABLED=true` 后，在 `/strategy-leaderboard` 切换盘前、开盘和盘中批次。按上海时间，09:25 的任务可在 09:30 前补跑，09:30 起完成的盘前候选不再按开盘价计收益。09:45、10:00 的实时信号不会补造。15:10 的收盘检查可在当天 18:00 前补跑。详情见[策略评测说明](screening-engine.md#全策略评测与策略排行榜)。
+
+低波相对强势 1.1 用最近三个已收盘交易日的指数走势判断是否暂停新增。手动选股和定时评测共用过去五个交易日的有效盘前入选记录，T+5 收盘前不重复选股，同一行业最多两只。手动预览不占名额，未成交的评测信号也占名额。详见[低波相对强势规则](screening-engine.md#低波相对强势-11-的新增约束)。
 
 - 默认取 `STRATEGY_EVALUATION_HORIZONS` 启用的最长期限。观察窗口可选最近 5、20、60 个到期批次，未到期的另列。模拟资金榜按每种策略独立回放，`STRATEGY_EVALUATION_CAPITAL` 默认为 100000 元，往返费用 `STRATEGY_EVALUATION_COST_BPS` 默认为 15 个基点。期末按已完整结算的批次计算，结算回撤不含未平仓期间的浮动损益。模拟资金与持仓账户相互独立。
 - `PORTFOLIO_TRADING_PLAN_ENABLED=true` 启用 `/portfolio/trading-plan`。Web 和收盘计划共用调度器记录的大盘状态。跨日期、跨午休或超过 20 分钟与两倍采样间隔中较长者的记录失效。大盘持续下跌或信号不足时暂停新增，`GET /api/v1/portfolio/trading-plan` 的 `market_state` 情景参数无法解除这两项限制。

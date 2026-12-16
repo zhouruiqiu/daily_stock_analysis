@@ -324,7 +324,8 @@ class StrategyOutcomeService:
         from src.core.trading_calendar import get_effective_trading_date
 
         closed = as_of_date or get_effective_trading_date("cn")
-        runs = [run for run in self.db.list_strategy_evaluation_runs(limit=365) if _cohort(run) == cohort]
+        runs = [run for run in self.db.list_strategy_evaluation_runs(limit=365) if _cohort(run) == cohort
+                and (as_of_date is None or run["selection_date"] <= closed)]
         # Keep upcoming picks visible without letting them crowd out the last five due batches.
         # Missing or failed results after maturity still consume a slot.
         period = int(horizon[:-1])
@@ -351,6 +352,7 @@ class StrategyOutcomeService:
                 run_ids=run_ids, horizon=horizon, version=_version(cohort),
             )
             if row["horizon"] == horizon and row.get("engine_version", _version(cohort)) == _version(cohort)
+            and (not row.get("target_trade_date") or row["target_trade_date"] <= closed)
         }
         items = []
         names = strategy_display_names()

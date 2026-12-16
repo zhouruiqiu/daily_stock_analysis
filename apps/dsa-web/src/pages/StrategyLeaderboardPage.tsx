@@ -1,3 +1,4 @@
+import DailyPicksPanel from '../components/DailyPicksPanel';
 import { useEffect, useState } from 'react';
 import { strategyEvaluationApi, type EvaluationCohort, type EvaluationStatus, type LeaderboardItem } from '../api/strategyEvaluation';
 
@@ -103,6 +104,7 @@ export default function StrategyLeaderboardPage() {
   }
 
   return <div className="mx-auto max-w-7xl space-y-5 p-4 sm:p-6">
+    {status?.dailyPicksEnabled && <DailyPicksPanel />}
     <section className="rounded-2xl border border-border bg-card p-5">
       <h1 className="text-xl font-semibold">策略排行榜</h1>
       <p className="mt-1 text-sm text-secondary-text">

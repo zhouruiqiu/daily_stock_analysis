@@ -91,6 +91,7 @@ class IntradayScreeningWorker:
             "notified": 0,
             "failed": 0,
         }
+        config = None
         try:
             config = self.config_provider()
             max_results = max(
@@ -126,6 +127,8 @@ class IntradayScreeningWorker:
                 "原因：行情或策略执行异常，请查看服务日志。"
             )
 
+        if getattr(config, "daily_picks_enabled", False):
+            return stats
         try:
             dispatch = self._get_notifier().send_with_results(content, route_type="alert", bypass_digest=True)
             stats["notified"] = int(bool(getattr(dispatch, "success", False)))
