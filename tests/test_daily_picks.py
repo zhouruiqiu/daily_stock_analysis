@@ -10,7 +10,7 @@ import pytest
 from src.config import Config
 from src.notification import NotificationChannel, NotificationService
 from src.services.daily_pick_portfolio import INDEX, replay, select, sessions_between
-from src.services.daily_pick_service import DailyPickService, read_events, report
+from src.services.daily_pick_service import DailyPickService, morning, read_events, report
 from src.services.strategy_evaluation_scheduler import StrategyEvaluationScheduler
 from src.services.strategy_evaluation_service import StrategyEvaluationService
 from src.storage import DatabaseManager
@@ -160,6 +160,28 @@ def test_scheduler_and_durable_publication_across_restart(db, monkeypatch):
     assert len(messages) == 13 and "招商银行" in messages[0] and "T+5" in messages[-1]
     assert not any("100000" in text or "股数" in text or "成本" in text for text in messages)
     assert not data["pending"] and json.dumps(data, allow_nan=False)
+
+
+def test_morning_separates_quotes_and_keeps_each_risk_when_they_differ():
+    from src.formatters import format_wechat_markdown
+
+    first = dict(name="交通银行", code="601328", score=61.8, industry="银行", risk="偏高",
+                 strategies=["大盘低估值防守"], watch_low=8.44, watch_high=8.78, breakout=8.87)
+    second = dict(first, name="安井食品", code="603345", industry="食品加工", score=61.37,
+                  strategies=["缩量回踩"], watch_low=90.87, watch_high=94.57, breakout=95.5)
+    signal = dict(picks=[first, second], reason="", warnings=["部分策略缺失"])
+    text = morning(DAY, signal)
+    assert text.count("风险偏高") == 1
+    assert "8.87\n\n02  安井食品 603345" in text
+    assert "90.87 – 94.57\n突破参考　95.50" in text
+    assert text.endswith("• 部分策略缺失")
+    assert format_wechat_markdown(text) == text
+
+    second["risk"] = "一般"
+    text = morning(DAY, signal)
+    assert "银行 · 风险偏高" in text and "食品加工 · 风险一般" in text
+    empty = morning(DAY, dict(picks=[], reason="大盘持续下跌", warnings=[]))
+    assert "大盘持续下跌" in empty and "按开盘价模拟" not in empty
 
 
 def test_no_late_publication_or_retry_and_failed_verification_recovers(db):

@@ -51,12 +51,35 @@ def report(db, through, capital):
 
 
 def morning(day, batch):
-    lines = [f"☀️ 盘前模拟推荐 · {day}", batch["reason"] or "按实际开盘价模拟，跟踪至 T+5"]
-    for p in batch["picks"]:
-        lines += [f"{p['name']} {p['code']} · {p['score']:.1f} 分 · 风险{p['risk']}",
-                  "、".join(p["strategies"]) + f" · {p['industry']}",
-                  f"观察 {p['watch_low']}–{p['watch_high']} · 突破参考 {p['breakout']}"]
-    return "\n".join(lines + batch["warnings"])
+    """Keep the mobile text layout readable in both WeCom text and Markdown."""
+    picks = batch["picks"]
+    lines = [f"☀️ 盘前模拟推荐 · {day}"]
+    if picks:
+        shared_risk = len({p["risk"] for p in picks}) == 1
+        summary = f"今日入选 {len(picks)} 只"
+        if shared_risk:
+            summary += f" · 风险{picks[0]['risk']}"
+        lines.append(summary)
+        for rank, p in enumerate(picks, 1):
+            sector = p["industry"]
+            if not shared_risk:
+                sector += f" · 风险{p['risk']}"
+            lines.extend([
+                "",
+                f"{rank:02d}  {p['name']} {p['code']}  ·  {p['score']:.1f} 分",
+                f"{sector} · {'、'.join(p['strategies'])}",
+                f"观察区间　{p['watch_low']:.2f} – {p['watch_high']:.2f}",
+                f"突破参考　{p['breakout']:.2f}",
+            ])
+        lines.extend(["", "────────────", "按开盘价模拟，跟踪至 T+5"])
+    else:
+        lines.append("今日暂无入选股票")
+    if batch["reason"]:
+        lines.append(batch["reason"])
+    if batch["warnings"]:
+        lines.extend(["", "📌 数据说明"])
+        lines.extend(f"• {warning}" for warning in batch["warnings"])
+    return "\n".join(lines)
 
 
 def evening(day, account):
