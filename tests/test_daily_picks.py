@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from src.config import Config
+from src.notification import NotificationChannel, NotificationService
 from src.services.daily_pick_portfolio import INDEX, replay, select, sessions_between
 from src.services.daily_pick_service import DailyPickService, read_events, report
 from src.services.strategy_evaluation_scheduler import StrategyEvaluationScheduler
@@ -104,7 +105,6 @@ class Quotes:
 
 def test_scheduler_and_durable_publication_across_restart(db, monkeypatch):
     from src.services import strategy_evaluation_service as evaluation
-    from src.notification import NotificationChannel
 
     class SimTime(datetime):
         @classmethod
@@ -122,16 +122,18 @@ def test_scheduler_and_durable_publication_across_restart(db, monkeypatch):
     daily = StrategyEvaluationService(db_manager=db, strategy_loader=lambda: ["trend"],
                                       snapshot_provider=lambda _: pd.DataFrame({"change_pct": [1.2]}),
                                       screen_runner=lambda *a, **kw: SimpleNamespace(picks=[pick]))
-    sent = []
+    channels = [NotificationChannel.WECHAT, NotificationChannel.WECHAT_WORK_APP]
+    sent = {ch: [] for ch in channels}
 
     def send(content, **kw):
-        assert kw["only_channel"] == NotificationChannel.WECHAT and kw["bypass_digest"]
-        sent.append(content)
+        assert kw["bypass_digest"]
+        sent[kw["only_channel"]].append(content)
         return True
 
     def build():
         service = DailyPickService(config, daily=daily, market=Quotes(), clock=lambda: current,
-                                   notifier=SimpleNamespace(send_with_results=send))
+                                   notifier=SimpleNamespace(send_with_results=send,
+                                                            get_channels_for_route=lambda _: channels))
         return StrategyEvaluationScheduler(config_provider=lambda: config, daily_service=daily,
                                            task_launcher=lambda task: task(), picks_service=service)
 
@@ -153,8 +155,10 @@ def test_scheduler_and_durable_publication_across_restart(db, monkeypatch):
     assert len(data["curve"]) == 6 and all(p["verified"] for p in data["curve"])
     assert data["batches"][-1]["picks"][0]["exit"]["reason"] == "到期"
     assert all(not b["picks"] for b in data["batches"][:-1])
-    assert len(sent) == 13 and "招商银行" in sent[0] and "T+5" in sent[-1]
-    assert not any("100000" in text or "股数" in text or "成本" in text for text in sent)
+    messages = sent[NotificationChannel.WECHAT]
+    assert sent[NotificationChannel.WECHAT_WORK_APP] == messages
+    assert len(messages) == 13 and "招商银行" in messages[0] and "T+5" in messages[-1]
+    assert not any("100000" in text or "股数" in text or "成本" in text for text in messages)
     assert not data["pending"] and json.dumps(data, allow_nan=False)
 
 
@@ -236,6 +240,7 @@ def test_open_review_deduplicates_each_direction_without_changing_morning(db):
             return result
 
     svc = DailyPickService(cfg, market=Moving(), notifier=SimpleNamespace(
+        get_channels_for_route=lambda _: [NotificationChannel.WECHAT_WORK_APP],
         send_with_results=lambda text, **kw: messages.append(text) or True))
     svc._job(DAY, "publish", lambda: batch("600036"))
     for minute in [45, 46, 47]:
@@ -336,3 +341,58 @@ def test_daily_market_does_not_treat_news_as_authoritative_disclosures(monkeypat
                         lambda *a, **kw: ([{"code": "600036", "news": "中标"}], []))
     result = market.DailyPickMarket().context({"600036", "000975"}, DAY)
     assert set(result) == {"000975"} and result["000975"]["announcement"] == "股东会"
+
+
+@pytest.mark.parametrize("failing", [NotificationChannel.WECHAT, NotificationChannel.WECHAT_WORK_APP])
+def test_partial_delivery_retries_only_failed_wecom_channel_across_restart(db, monkeypatch, failing):
+    from src import notification
+    from src.notification_noise import reset_notification_noise_state
+
+    config = Config(daily_picks_enabled=True, notification_cooldown_seconds=60,
+                    notification_dedup_ttl_seconds=60, notification_digest_enabled=True)
+    monkeypatch.setattr(notification, "get_config", lambda: config)
+    channels = [NotificationChannel.WECHAT, NotificationChannel.WECHAT_WORK_APP, NotificationChannel.EMAIL]
+    calls = []
+    reset_notification_noise_state()
+
+    def service():
+        notifier = NotificationService()
+        monkeypatch.setattr(notifier, "_available_channels", channels)
+
+        def attempt(channel):
+            calls.append(channel)
+            return channel != failing or calls.count(channel) > 1
+
+        monkeypatch.setattr(notifier, "send_to_wechat", lambda *a, **kw: attempt(NotificationChannel.WECHAT))
+        monkeypatch.setattr(notifier, "send_to_wechat_work_app",
+                            lambda *a, **kw: attempt(NotificationChannel.WECHAT_WORK_APP))
+        monkeypatch.setattr(notifier, "send_to_email", lambda *a, **kw: attempt(NotificationChannel.EMAIL))
+        return DailyPickService(config, notifier=notifier)
+
+    try:
+        assert service()._send(DAY, "morning", "盘前模拟推荐") is None
+        assert report(db, DAY, 100000)["jobs"]["morning"] == "failed"
+        assert calls == channels[:2]
+        service()._send(DAY, "morning", "盘前模拟推荐")
+        service()._send(DAY, "morning", "盘前模拟推荐")
+        assert calls == [*channels[:2], failing]
+        assert report(db, DAY, 100000)["jobs"]["morning"] == "done"
+    finally:
+        reset_notification_noise_state()
+
+
+def test_picks_respect_route_and_legacy_receipts(db):
+    cfg = Config(daily_picks_enabled=True)
+    sent = []
+    notifier = SimpleNamespace(
+        get_channels_for_route=lambda _: [NotificationChannel.EMAIL, NotificationChannel.WECHAT_WORK_APP],
+        send_with_results=lambda text, **kw: sent.append(kw["only_channel"]) or True,
+    )
+    service = DailyPickService(cfg, notifier=notifier)
+    service._job(DAY, "morning", lambda: {"sent": True})
+    service._send(DAY, "morning", "已发送的早报")
+    service._send(DAY, "evening", "模拟推荐复盘")
+    assert sent == [NotificationChannel.WECHAT_WORK_APP]
+    cfg.strategy_evaluation_weekly_notify = False
+    service._send(DAY, "weekly", "周榜")
+    assert sent == [NotificationChannel.WECHAT_WORK_APP]

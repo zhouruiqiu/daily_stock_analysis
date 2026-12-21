@@ -136,24 +136,43 @@ class DailyPickService:
             ).values(status=status, payload=payload, updated_at=utc_naive_now()))
             return result if changed.rowcount else None
 
+    def _send_channel(self, day, kind, content, notifier, channel):
+        # Keep the job key within the existing 32-character column, including risk_up_XXXXXX.
+        key = f"{kind}_{channel.value}"
+
+        def deliver():
+            result = notifier.send_with_results(
+                content, route_type="alert", bypass_digest=True, only_channel=channel,
+                dedup_key=f"daily-picks-{day}-{key}", cooldown_key=f"daily-picks-{channel.value}",
+            )
+            if not getattr(result, "success", result is True):
+                logger.warning("Daily picks %s %s rejected: %s", day, key, getattr(result, "status", "failed"))
+                raise RuntimeError("Notification unavailable")
+            return {"sent": True}
+
+        return self._job(day, key, deliver)
+
     def _send(self, day, kind, content):
         from src.notification import NotificationChannel, NotificationService
 
-        weekly = kind == "weekly"
-        if weekly and not self.config.strategy_evaluation_weekly_notify:
+        if kind == "weekly" and not self.config.strategy_evaluation_weekly_notify:
             return
         if kind in {"morning", "evening"} and not self.config.strategy_evaluation_daily_notify:
             return
 
-        def deliver():
-            result = (self.notifier or NotificationService()).send_with_results(
-                content, route_type="alert", bypass_digest=True, only_channel=NotificationChannel.WECHAT,
-                dedup_key=f"daily-picks-{day}-{kind}")
-            if not getattr(result, "success", result is True):
-                raise RuntimeError("Notification unavailable")
-            return {"sent": True}
+        def deliver_all():
+            notifier = self.notifier or NotificationService()
+            allowed = notifier.get_channels_for_route("alert")
+            receipts = {}
+            for channel in (NotificationChannel.WECHAT, NotificationChannel.WECHAT_WORK_APP):
+                if channel in allowed:
+                    receipts[channel.value] = self._send_channel(day, kind, content, notifier, channel)
+            if not receipts or not all(receipts.values()):
+                raise RuntimeError("Incomplete WeCom delivery")
+            return {"sent": True, "channels": list(receipts)}
 
-        return self._job(day, kind, deliver)
+        # Retain the aggregate key for the scheduler and previously completed jobs.
+        return self._job(day, kind, deliver_all)
 
     def _prepare(self, day, previous):
         if self.daily.snapshot_provider == self.daily._load_snapshot:
