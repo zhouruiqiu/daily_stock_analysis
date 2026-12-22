@@ -28,7 +28,7 @@ def sessions_between(start, end):
     return [d.date() for d in sessions]
 
 
-def _allocate(batch, quotes, active, cash, limit):
+def _allocate(batch, quotes, active, cash, limit, entries):
     # Earlier positions are marked at the opening auction. Today's sale proceeds
     # cannot finance purchases at the same opening auction.
     exposure = Counter()
@@ -41,18 +41,30 @@ def _allocate(batch, quotes, active, cash, limit):
     available = min(batch["capital"] / 6, cash - nav * PROFILE.min_cash_pct,
                     nav * limit - sum(exposure.values()))
     fee = batch["fee_bps"] / 20000
+    # A later fill cannot change an earlier opening allocation. Reserve its share
+    # until the 09:35 decision and never reallocate a rejected order retroactively.
+    orders = sorted(batch["picks"], key=lambda p: bool(p.get("delayed_entry")))
     remaining = sum(not (quotes[p["code"]].get("halted") or quotes[p["code"]].get("up_open"))
-                    for p in batch["picks"])
-    for p in batch["picks"]:
+                    for p in orders)
+    for p in orders:
         bar = quotes[p["code"]]
+        p.update(points=[], quantity=0, entry=None, exit=None)
         price = bar["open"]
+        if p.get("delayed_entry"):
+            confirm = entries.get(p["code"])
+            if not confirm or confirm.get("skip"):
+                if not bar.get("halted") and not bar.get("up_open"):
+                    remaining -= 1
+                if confirm:
+                    p["skip"] = confirm["skip"]
+                continue
+            price = confirm["price"]
         budget = min(available, nav * .10, nav * PROFILE.industry_cap - exposure[p["industry"]])
         unit = 200 if p["code"].startswith(("688", "689")) else 100
         if not bar.get("halted") and not bar.get("up_open"):
             budget = min(budget, max(price * unit * (1 + fee), available / remaining))
             remaining -= 1
         quantity = floor_to_lot(budget / (price * (1 + fee)), unit) if price > 0 and budget > 0 else 0
-        p.update(points=[], quantity=0, entry=None, exit=None)
         if bar.get("halted") or bar.get("up_open") or not quantity:
             if bar.get("limit_unknown"):
                 p["skip"] = "涨停价未确认"
@@ -95,7 +107,9 @@ def _mark(p, bar, index, day, age):
     if age <= HORIZON:
         raw = pct(close, entry)
         benchmark = pct(index["close"], p["index_entry"])
-        p["max_gain_pct"] = max(p["max_gain_pct"], pct(high, entry))
+        # The daily high can precede a delayed entry.
+        visible_high = close if age == 0 and p.get("delayed_entry") else high
+        p["max_gain_pct"] = max(p["max_gain_pct"], pct(visible_high, entry))
         p["peak"] = max(p["peak"], close)
         p["max_drawdown_pct"] = min(p["max_drawdown_pct"], pct(close, p["peak"]))
         p["points"].append(dict(
@@ -143,7 +157,11 @@ def replay(events: dict[date, dict], through: date, capital: float) -> dict:
             break
         if batch:
             limit = 0 if locked or pause else .40 if reduced else 1 - PROFILE.min_cash_pct
-            cash = _allocate(batch, quotes, active, cash, limit)
+            entries = data.get("sector_entry", {})
+            if final and any(p.get("delayed_entry") and p["code"] not in entries for p in batch["picks"]):
+                pending = day.isoformat()
+                break
+            cash = _allocate(batch, quotes, active, cash, limit, entries)
             active.extend(batch["picks"])
         if not final:
             pending = day.isoformat()
@@ -168,7 +186,8 @@ def replay(events: dict[date, dict], through: date, capital: float) -> dict:
                           return_pct=pct(nav, capital), benchmark_pct=pct(index["close"], first_index),
                           drawdown_pct=pct(nav, peak), verified="verify" in data))
     reservations = {p["code"]: p["industry"] for p in active
-                    if p["age"] < HORIZON or (p.get("quantity") and not p.get("exit"))}
+                    if (p["age"] < HORIZON or (p.get("quantity") and not p.get("exit")))
+                    and p.get("skip") != "高开达到 3%"}
     reason = "组合回撤锁定" if locked else "单日亏损暂停" if pause else "历史行情待补" if pending else ""
     recorded = {batch["day"] for batch in batches}
     for day in publications:

@@ -418,3 +418,81 @@ def test_picks_respect_route_and_legacy_receipts(db):
     cfg.strategy_evaluation_weekly_notify = False
     service._send(DAY, "weekly", "周榜")
     assert sent == [NotificationChannel.WECHAT_WORK_APP]
+
+
+def test_sector_gap_and_delayed_entry_dont_change_other_open_fills(db, monkeypatch):
+    from src.services import daily_pick_market
+    from src.services.daily_pick_market import DailyPickMarket
+
+    cfg = Config(daily_picks_enabled=True)
+    quotes = Quotes()
+    quotes.sector_entry = DailyPickMarket().sector_entry
+    opening = {INDEX: bar(4000), "600036": bar(20), "000066": bar(10.3, previous=10), "002384": bar(21, up_limit=23.1)}
+    quotes.live = lambda *_: opening
+    quotes.closing = lambda *a, **kw: {"bars": {**opening, "002384": bar(21, high=30, close=22)}}
+    calls = []
+
+    def minutes(code, day, opening_price):
+        calls.append(code)
+        if len(calls) == 1:
+            raise ValueError("Not available yet")
+        return 21.5
+
+    monkeypatch.setattr(daily_pick_market, "sector_entry_price", minutes)
+    svc = DailyPickService(cfg, market=quotes)
+    published = batch("002384", "000066", "600036")
+    for p in published["picks"][:2]:
+        p["delayed_entry"] = True
+    svc._job(DAY, "publish", lambda: published)
+    start = datetime(2026, 12, 8, 9, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+    svc.run(start)
+
+    def picks():
+        return report(db, DAY, 100000)["batches"][0]["picks"]
+
+    before = picks()
+    assert before[0]["entry"] is None and before[2]["entry"] == 20 and not calls
+    svc.run(start.replace(minute=35))
+    assert picks()[0]["entry"] is None
+    svc.run(start.replace(minute=36))
+    svc.run(start.replace(hour=15, minute=15))
+    after = picks()
+    assert calls == ["002384", "002384"]
+    assert after[0]["entry"] == 21.5 and after[0]["points"][0]["raw_pct"] == 2.3256
+    assert after[0]["max_gain_pct"] == 2.3256
+    assert after[1]["quantity"] == 0 and "高开" in after[1]["skip"]
+    assert after[2]["entry"] == 20 and after[2]["quantity"] == before[2]["quantity"]
+
+
+def test_entry_uses_same_day_second_sina_bar_only(monkeypatch):
+    from src.services.screening import daily
+    frame = pd.DataFrame({
+        "date": ["2026-12-07 09:40:00", "2026-12-08 09:35:00", "2026-12-08 09:40:00"],
+        "open": [15, 11, 12], "volume": [100, 100, 200],
+    })
+    monkeypatch.setattr(daily, "_sina_bars", lambda *a, **kw: frame)
+    assert daily.sector_entry_price("600036", DAY, 11) == 12
+    with pytest.raises(ValueError, match="disagree"):
+        daily.sector_entry_price("600036", DAY, 10)
+    frame = frame.drop(index=2)
+    with pytest.raises(ValueError, match="Missing"):
+        daily.sector_entry_price("600036", DAY, 11)
+
+
+def test_combined_signal_marks_only_new_rotation_picks_for_delayed_entry():
+    from src.services.daily_pick_selection import shortlist
+
+    prior = Quotes().prepare(DAY, DAY)
+    item = dict(stock_name="招商银行", stock_code="600036", industry="银行", auction_price=20,
+                screen_score=95, board_heat_score=80, pe_ratio=8, strategy_version="1.1")
+    other = dict(item, stock_code="600001", stock_name="示例")
+    run = dict(status="completed", selection_date=DAY, summary=dict(
+        market_regime="up", strategies={"trend": [item, other], "sector_rotation": [item]}))
+    result = shortlist(run, prior, {"items": []}, {"pause": "", "reservations": {}, "capital": 100000},
+                       Quotes(), DAY)
+    assert {p["code"]: p["delayed_entry"] for p in result["picks"]} == {"600036": True, "600001": False}
+    assert morning(DAY, result).count("高开≥3%") == 1
+    item["strategy_version"] = "1.0"
+    old = shortlist(run, prior, {"items": []}, {"pause": "", "reservations": {}, "capital": 100000},
+                    Quotes(), DAY)
+    assert not any(p["delayed_entry"] for p in old["picks"])

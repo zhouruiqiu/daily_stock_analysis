@@ -45,7 +45,7 @@ export type DailyPicksReport = {
   batches: Array<{ day: string; warnings: string[]; reason: string; picks: Array<{
     code: string; name: string; industry: string; score: number; risk: string; strategies: string[]; reason: string;
     news: string; factors: Record<string, number>; watchLow: number; watchHigh: number; breakout: number;
-    entry?: number; quantity?: number; skip?: string; exit?: { day: string; reason: string; price: number };
+    delayedEntry?: boolean; entry?: number; quantity?: number; skip?: string; exit?: { day: string; reason: string; price: number };
     maxGainPct: number; maxDrawdownPct: number;
     points: Array<{ day: string; close: number; dailyPct: number; netPct: number; rawPct: number; excessPct: number; halted: boolean }>;
   }> }>;

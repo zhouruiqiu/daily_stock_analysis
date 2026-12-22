@@ -5,7 +5,7 @@ from statistics import mean
 from src.services.daily_pick_market import number
 from src.services.daily_pick_portfolio import select
 from src.services.screening.candidate_context import classify_context_events, classify_negative_events
-from src.services.screening.selection import industry_key
+from src.services.screening.selection import delayed_sector_entry, industry_key
 from src.services.strategy_evaluation_service import late_preopen, strategy_display_names
 
 WEIGHTS = dict(history=25, technical=20, flow=15, sector=15, financial=10, news=10, market=5)
@@ -89,6 +89,7 @@ def shortlist(run, prep, board, account, market, previous):
         strategies = [names.get(s, s) for s, _ in rows]
         candidates.append(dict(
             code=code, name=name, score=score, factors=factors, strategies=strategies,
+            delayed_entry=any(delayed_sector_entry(s, r.get("strategy_version")) for s, r in rows),
             industry=sector, news=news[:240], reference=price, watch_low=round(price * .98, 2),
             watch_high=round(price * 1.02, 2), breakout=round(price * 1.03, 2),
             risk="偏高" if regime == "down" or code.startswith(("30", "68", "92")) else "一般",

@@ -2,8 +2,8 @@
 # Licensed under Apache-2.0 and modified for daily_stock_analysis.
 name: sector_rotation
 display_name: 行业相对强度轮动
-description: 按行业近20日超额收益中位数选择强势行业，每个行业取一只强于行业中位数且站上MA20的股票
-version: "1.0"
+description: 行业5日与20日超额中位数均为正，个股站上MA60且高出MA20不超过10%。高开达到3%跳过，09:35后模拟入场
+version: "1.1"
 category: trend
 tags: [sector_rotation, experimental]
 analysis_skills: [bull_trend]

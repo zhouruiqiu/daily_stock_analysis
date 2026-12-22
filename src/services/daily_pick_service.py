@@ -19,7 +19,7 @@ from src.services.strategy_review_service import COHORT_LABELS, daily_health, fi
 from src.storage import DailyPickEvent, DatabaseManager, utc_naive_now
 
 logger = logging.getLogger(__name__)
-INPUTS = ("publish", "open", "close", "verify")
+INPUTS = ("publish", "open", "sector_entry", "close", "verify")
 
 
 def read_events(db, through, *, kinds=INPUTS, start=None):
@@ -71,7 +71,12 @@ def morning(day, batch):
                 f"观察区间　{p['watch_low']:.2f} – {p['watch_high']:.2f}",
                 f"突破参考　{p['breakout']:.2f}",
             ])
-        lines.extend(["", "────────────", "按开盘价模拟，跟踪至 T+5"])
+            if p.get("delayed_entry"):
+                lines.append("高开≥3% 跳过，09:35 后模拟")
+        note = "按开盘价模拟，跟踪至 T+5"
+        if any(p.get("delayed_entry") for p in picks):
+            note = "按标注时间模拟，未标注按开盘价，跟踪至 T+5"
+        lines.extend(["", "────────────", note])
     else:
         lines.append("今日暂无入选股票")
     if batch["reason"]:
@@ -257,6 +262,26 @@ class DailyPickService:
             raise ValueError("Opening prices not ready")
         return dict(bars=bars)
 
+    def _record_entries(self, day, bars, published, *, final=False):
+        picks = [p for p in published.get("picks", []) if p.get("delayed_entry")]
+        if not picks:
+            return {}
+
+        def collect():
+            entries = {}
+            for pick in picks:
+                code = pick["code"]
+                receipt = self._job(day, f"entry_{code}", lambda: self.market.sector_entry(day, pick, bars[code]))
+                if receipt:
+                    entries[code] = receipt
+                elif final:
+                    entries[code] = {"skip": "入场行情未核验"}
+            if len(entries) != len(picks):
+                raise ValueError("Waiting for sector entry prices")
+            return entries
+
+        return self._job(day, "sector_entry", collect)
+
     def _check(self, day, previous, time):
         codes, _, today = self._inputs(day, previous)
         bars = self.market.live(day, codes)
@@ -274,6 +299,8 @@ class DailyPickService:
         for batch in account["batches"][:6]:
             for p in batch["picks"]:
                 code = p["code"]
+                if p.get("delayed_entry") and not p.get("entry"):
+                    continue
                 if code not in bars or p.get("exit") or p.get("skip"):
                     continue
                 bar = bars[code]
@@ -296,6 +323,15 @@ class DailyPickService:
                 result["bars"][code].pop("limit_unknown", None)
                 result["bars"][code]["up_open"] = quote.get("up_open", False)
                 result["bars"][code]["open"] = quote["open"]
+                if quote.get("previous"):
+                    result["bars"][code]["previous"] = quote["previous"]
+                if quote.get("up_limit"):
+                    result["bars"][code]["up_limit"] = quote["up_limit"]
+        published = current.get("publish", {})
+        if any(p.get("delayed_entry") for p in published.get("picks", [])):
+            entries = self._record_entries(day, result["bars"], published, final=verify)
+            if not entries:
+                raise ValueError("Sector entry missing at settlement")
         return result
 
     def _weekly(self, day, account):
@@ -364,7 +400,10 @@ class DailyPickService:
         if "08:45" <= time < "09:30":
             self._preopen(day, previous, time)
         elif "09:30" <= time < "09:45":
-            self._job(day, "open", lambda: self._opening(day, previous))
+            opening = self._job(day, "open", lambda: self._opening(day, previous))
+            if opening and time >= "09:35":
+                current = read_events(self.db, day, kinds=["publish"], start=day).get(day, {})
+                self._record_entries(day, opening["bars"], current.get("publish", {}))
         elif "15:15" <= time < "19:00":
             self._postclose(day, time)
         if "09:30" <= time <= "11:30" or "13:00" <= time < "15:00":

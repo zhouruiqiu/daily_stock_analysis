@@ -76,7 +76,8 @@ export default function DailyPicksPanel({ compact = false }: { compact?: boolean
           <p>{p.industry} · 风险{p.risk} · {p.strategies.join('、')}</p>
           <p className="text-xs">观察 {p.watchLow}–{p.watchHigh} · 突破参考 {p.breakout}</p>
           {data.openingReview?.changes[p.code] != null && <p>09:45 涨跌 {pct(data.openingReview.changes[p.code])}</p>}
-          <p>{p.skip || (p.entry ? `模拟开盘 ${p.entry} · ${p.quantity} 股` : '待确认开盘')}</p>
+          {p.delayedEntry && <p className="text-xs text-secondary-text">高开 ≥ 3% 跳过 · 09:35 后模拟</p>}
+          <p>{p.skip || (p.entry ? `模拟入场 ${p.entry} · ${p.quantity} 股` : '待确认入场')}</p>
           <details><summary className="cursor-pointer text-secondary-text">入选依据与消息</summary>
             <div className="mt-2 space-y-2 break-words text-xs"><p>{p.reason}</p><p>{p.news}</p>
               <p>{Object.entries(p.factors).map(([k, v]) => `${factors[k] || k} ${v}`).join(' · ')}</p></div>
@@ -89,7 +90,7 @@ export default function DailyPicksPanel({ compact = false }: { compact?: boolean
         {data.batches.length > 6 && <button type="button" className="btn-secondary" onClick={() => setHistory(!history)}>
           {history ? '收起历史' : '查看历史'}</button>}
       </div>
-      <p className="text-xs text-secondary-text">每格上行为持续持有收益，下行为风控净收益。T+0 从当日开盘算起，后续按交易日计算。点击股票查看详情。</p>
+      <p className="text-xs text-secondary-text">每格上行为持续持有收益，下行为风控净收益。T+0 从模拟入场价算起，后续按交易日计算。点击股票查看详情。</p>
       <div className="overflow-x-auto"><table className="w-full whitespace-nowrap text-right text-xs tabular-nums">
         <thead><tr className="text-secondary-text"><th className="py-2 text-left">推荐日期 / 股票</th>
           {[0, 1, 2, 3, 4, 5].map(i => <th key={i} className="px-2">T+{i}</th>)}<th>持有超额 / 退出</th></tr></thead>
@@ -99,7 +100,7 @@ export default function DailyPicksPanel({ compact = false }: { compact?: boolean
             <td className="py-3 text-left"><details><summary className="cursor-pointer">{b.day} · {p.name}</summary>
               <div className="mt-2 max-w-60 space-y-1 whitespace-normal text-secondary-text">
                 <p>{p.code} · {p.score} 分 · {p.strategies.join('、')}</p><p>{p.reason}</p><p>{p.news}</p>
-                {p.entry && <p>开盘 {p.entry} · 最高收益 {pct(p.maxGainPct)} · 最大收盘回撤 {pct(p.maxDrawdownPct)}</p>}
+                {p.entry && <p>{p.delayedEntry ? '09:35 后入场' : '开盘'} {p.entry} · 最高收益 {pct(p.maxGainPct)} · 最大收盘回撤 {pct(p.maxDrawdownPct)}</p>}
                 {p.points.map(pt => <p key={pt.day}>{pt.day} 收 {pt.close} · 当日 {pct(pt.dailyPct)} {pt.halted && '停牌'}</p>)}
                 {p.exit && <p>{p.exit.day} · {p.exit.reason} {p.exit.price}</p>}
               </div></details></td>

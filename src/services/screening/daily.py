@@ -149,6 +149,7 @@ def enrich_daily_features(
 
                 close = hist["close"]
                 features.update(
+                    return_5d=(float(close.iloc[-1] / close.iloc[-6]) - 1) * 100,
                     return_20d=(float(close.iloc[-1] / close.iloc[-21]) - 1) * 100,
                     close_0=float(close.iloc[-1]),
                     contraction=vcp_contraction_ratio(
@@ -838,6 +839,10 @@ def _fetch_daily_sina(code: str, *, lookback_days: int, is_index: bool = False) 
     deliberately placed behind Tencent in ``auto`` but ahead of wrapper-heavy
     sources that are more prone to dependency/API drift.
     """
+    return _sina_bars(code, count=max(int(lookback_days), 30), scale=240, is_index=is_index)
+
+
+def _sina_bars(code: str, *, count: int, scale: int, is_index: bool) -> pd.DataFrame:
     symbol = _to_tencent_code(code)
     if is_index:
         from data_provider.tencent_fetcher import _to_tencent_symbol
@@ -845,10 +850,9 @@ def _fetch_daily_sina(code: str, *, lookback_days: int, is_index: bool = False) 
         symbol = _to_tencent_symbol(code if not code.isdigit() or code.startswith("399") else f"sh{code}")
         if not symbol:
             raise ValueError("Unsupported index code")
-    count = max(int(lookback_days), 30)
     response = requests.get(
         "https://quotes.sina.cn/cn/api/openapi.php/CN_MarketDataService.getKLineData",
-        params={"symbol": symbol, "scale": 240, "ma": "no", "datalen": count},
+        params={"symbol": symbol, "scale": scale, "ma": "no", "datalen": count},
         headers={"User-Agent": "Mozilla/5.0"},
         timeout=10,
     )
@@ -880,6 +884,27 @@ def _fetch_daily_sina(code: str, *, lookback_days: int, is_index: bool = False) 
     for col in ("open", "close", "high", "low", "volume", "amount"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     return df.tail(count).copy()
+
+
+def sector_entry_price(code: str, day: date, opening: float, *, is_index: bool = False) -> float:
+    """Use the open of the five-minute bar ending 09:40. Never substitute the daily open."""
+    import math
+
+    frame = _sina_bars(code, count=1200, scale=5, is_index=is_index)
+    times = pd.to_datetime(frame["date"], errors="coerce")
+    bars = frame.set_index(times)
+    prices = []
+    for clock in ("09:35", "09:40"):
+        window = bars.loc[bars.index == pd.Timestamp(f"{day} {clock}")]
+        if len(window) != 1:
+            raise ValueError("Missing or duplicate opening bar")
+        row = window.iloc[0]
+        if not all(math.isfinite(row[k]) and row[k] > 0 for k in ("open", "volume")):
+            raise ValueError("No opening liquidity")
+        prices.append(float(row["open"]))
+    if not math.isclose(prices[0], opening, abs_tol=0.005):
+        raise ValueError("Opening quotes disagree")
+    return prices[1]
 
 
 def _fetch_daily_tushare(code: str, *, lookback_days: int) -> pd.DataFrame:

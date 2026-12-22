@@ -44,7 +44,7 @@ from src.services.screening.scorer import (
     factor_score_columns,
     normalized_factor_weights,
 )
-from src.services.screening.selection import LOW_VOL_RULE
+from src.services.screening.selection import LOW_VOL_RULE, SECTOR_RULE
 from src.services.screening.selection_variant import apply_seeded_selection_variant
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
 from src.services.screening.strategy import load_all_strategies
@@ -716,6 +716,14 @@ def _screen_with_config(
         analyzer_names=analyzer_names,
     )
     picks = selection_variant.picks
+    if rule == SECTOR_RULE:
+        # Filter the original shortlist after ranking. Do not promote lower-ranked sectors.
+        eligible = set(df.loc[df["sector_eligible"], "code"])
+        picks = [p for p in picks if p.code in eligible]
+        for rank, pick in enumerate(picks, 1):
+            pick.rank = rank
+        if not picks:
+            pause_reason = "行业强度或个股均线条件未通过"
     _emit_progress(progress_callback, 88, "选股核心流程完成")
 
     return ScreenResult(

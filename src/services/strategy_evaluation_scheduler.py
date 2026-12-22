@@ -12,6 +12,7 @@ from src.core.trading_calendar import is_market_open
 from src.services.strategy_evaluation_service import StrategyEvaluationService, strategy_display_names, late_preopen
 from src.services.strategy_review_service import COHORT_LABELS, claim_review, daily_health, finish_review
 from src.services.strategy_outcome_service import StrategyOutcomeService
+from src.services.screening.selection import delayed_sector_entry
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,8 @@ class StrategyEvaluationScheduler:
             codes = "、".join(item.get("stock_code", "") for item in picks)
             pause = (summary.get("pauses") or {}).get(strategy)
             label = "（开盘后完成，不排名）" if late_preopen(result, strategy) else ""
+            if any(delayed_sector_entry(strategy, p.get("strategy_version")) for p in picks):
+                label += "（高开≥3%跳过，09:35 后模拟）"
             lines.append(f"{names.get(strategy, strategy)}{label}：{pause or codes or '无符合条件的标的'}")
         return "\n".join(lines)
 

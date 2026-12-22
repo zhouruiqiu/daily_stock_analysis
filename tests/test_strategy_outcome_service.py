@@ -346,3 +346,29 @@ def test_simulated_cash_is_reserved_until_close_and_accounts_are_independent():
     assert account["ending_equity"] == 9680.7
     assert account["max_drawdown_pct"] > 4
     assert simulate_account([batch(7, 50, 50)], 10000, 1, 0)["ending_equity"] == 10000
+
+
+def test_sector_outcomes_keep_legacy_open_and_exclude_gap_skips_from_batch(monkeypatch):
+    from src.services import strategy_outcome_service as service
+    days = [date(2026, 8, 19), date(2026, 8, 20)]
+    db = _Db()
+    db.list_strategy_evaluation_picks = lambda **kw: [
+        dict(id=i, run_id='r1', stock_code=code, strategy='sector_rotation', strategy_version=version,
+             auction_price=10) for i, (code, version) in enumerate(
+                 [('600036', '1.0'), ('000066', '1.1'), ('002384', '1.1')], 1)
+    ]
+
+    def bars(code, start, end, is_index):
+        opening = 100 if is_index else 10.3 if code == '000066' else 10
+        return pd.DataFrame([dict(date=d, open=opening, close=opening, low=opening) for d in days])
+
+    calls = []
+    monkeypatch.setattr(service, 'sector_entry_price', lambda c, *_: calls.append(c) or 10.1)
+    engine = StrategyOutcomeService(db_manager=db, bar_provider=bars, trade_days_provider=lambda *_: days)
+    engine.run_due(days[1], horizons=[1])
+    assert calls == ['002384']
+    assert db.outcomes[1, '1d']['entry_open'] == 10
+    assert db.outcomes[2, '1d']['reason_code'] == 'sector_gap'
+    assert db.outcomes[3, '1d']['entry_open'] == 10.1
+    row = engine.get_leaderboard('1d', as_of_date=days[1])['items'][0]
+    assert row['evaluated_count'] == 2 and row['complete_days'] == 1

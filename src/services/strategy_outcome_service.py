@@ -14,6 +14,8 @@ from typing import Any, Callable, Optional
 import pandas as pd
 
 from src.services.strategy_evaluation_service import late_preopen, strategy_display_names
+from src.services.screening.daily import sector_entry_price
+from src.services.screening.selection import delayed_sector_entry, sector_gap_blocked
 from src.storage import DatabaseManager
 
 logger = logging.getLogger(__name__)
@@ -314,6 +316,28 @@ class StrategyOutcomeService:
         stock = bars(pick["stock_code"], False)
         if not set(sessions).issubset(stock.index):
             return {"reason_code": "incomplete_bars"}
+        if delayed_sector_entry(pick["strategy"], pick.get("strategy_version")):
+            entry = stock.loc[start]
+            try:
+                opening = _price(entry.open)
+                reference = _price(entry.get("pre_close", pick.get("auction_price")))
+            except (TypeError, ValueError):
+                return {"reason_code": "incomplete_bars"}
+            if sector_gap_blocked(opening, reference):
+                return {"status": "unable", "reason_code": "sector_gap"}
+            key = ("sector_entry", pick["stock_code"])
+            if key not in cache:
+                try:
+                    cache[key] = sector_entry_price(pick["stock_code"], start, opening)
+                except Exception as exc:
+                    logger.warning("Sector minute bar unavailable for %s: %s", pick["stock_code"], type(exc).__name__)
+                    cache[key] = None
+            if cache[key] is None or start not in benchmark.index:
+                return {"reason_code": "sector_entry_pending"}
+            try:
+                signal = (cache[key], _price(benchmark.loc[start, "open"]))
+            except (TypeError, ValueError):
+                return {"reason_code": "benchmark_pending"}
         try:
             return _evaluate(stock.loc[sessions], benchmark, start, target, signal)
         except (KeyError, TypeError, ValueError):
@@ -379,6 +403,10 @@ class StrategyOutcomeService:
                     continue
                 if late_preopen(run, strategy):
                     late += 1
+                    continue
+                picks = [p for p in picks if outcomes.get(p["id"], {}).get("reason_code") != "sector_gap"]
+                if not picks:
+                    empty += 1
                     continue
                 rows = [outcomes.get(pick["id"], {}) for pick in picks]
                 if (cohort != _PREOPEN and not summary.get("benchmark_entry")) or any(

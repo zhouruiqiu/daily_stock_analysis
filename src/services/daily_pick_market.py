@@ -13,9 +13,10 @@ from data_provider.tencent_fetcher import TencentFetcher, _to_tencent_symbol
 from data_provider.tushare_fetcher import _TushareHttpClient, _resolve_tushare_http_url
 from src.services.daily_pick_portfolio import INDEX
 from src.services.screening.candidate_context import candidate_announcements, collect_candidate_context
+from src.services.screening.daily import sector_entry_price
 from src.services.screening.disclosures import published_reports
 from src.services.screening.normalize import safe_text
-from src.services.screening.selection import low_vol_market_down, low_vol_sessions
+from src.services.screening.selection import low_vol_market_down, low_vol_sessions, sector_gap_blocked
 from src.services.screening.source_guard import call_with_timeout
 from src.services.strategy_outcome_service import StrategyOutcomeService
 
@@ -87,6 +88,7 @@ def _bar(row, source):
 
 
 def _limits(bar, up, down):
+    bar["up_limit"] = up
     bar["up_open"] = bool(up and bar["open"] >= up)
     bar["locked_down"] = bool(down and bar["high"] <= down)
     return bar
@@ -99,7 +101,10 @@ def _daily(day, code):
     rows = frame[frame.date == day]
     if len(rows) != 1 or number(rows.iloc[0].get("vol"), 0) <= 0:
         return None
-    return _bar(rows.iloc[0], "tushare" if "ts_code" in rows else "sina")
+    bar = _bar(rows.iloc[0], "tushare" if "ts_code" in rows else "sina")
+    if bar:
+        bar["previous"] = number(rows.iloc[0].get("pre_close"))
+    return bar
 
 
 class DailyPickMarket:
@@ -155,6 +160,22 @@ class DailyPickMarket:
                 bars[code] = bar if code == INDEX else _limits(bar, number(f[47]), number(f[48]))
         return bars
 
+    def sector_entry(self, day, pick, bar):
+        """Price a single sector signal without changing the auction or the daily bar."""
+        if bar.get("halted"):
+            return {"skip": "停牌"}
+        previous = number(bar.get("previous")) or number(pick.get("reference"))
+        if not previous or previous <= 0:
+            raise ValueError("Missing reference for sector entry")
+        if sector_gap_blocked(bar["open"], previous):
+            return {"skip": "高开达到 3%"}
+        if bar.get("limit_unknown") or not bar.get("up_limit"):
+            raise ValueError("Unknown price limit for sector entry")
+        price = sector_entry_price(pick["code"], day, bar["open"])
+        if price >= bar["up_limit"]:
+            return {"skip": "入场时涨停"}
+        return {"price": price}
+
     def closing(self, day, codes, prior, *, verify=False, initial=None):
         bars = dict(initial or {}) if verify else optional(self.live, day, codes, closing=True) or {}
         if verify and not bars:
@@ -176,7 +197,7 @@ class DailyPickMarket:
                         row = by_code[code]
                         _limits(bar, number(row.up_limit), number(row.down_limit))
                     elif code != INDEX and old:
-                        bar.update(up_open=old.get("up_open"), locked_down=old.get("locked_down"))
+                        bar.update(up_open=old.get("up_open"), up_limit=old.get("up_limit"), locked_down=old.get("locked_down"))
                     elif code != INDEX:
                         # Without a published limit, avoid crediting an unobservable fill.
                         bar.update(up_open=True, limit_unknown=True, locked_down=bar["high"] == bar["low"])

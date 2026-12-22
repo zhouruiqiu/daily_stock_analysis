@@ -289,9 +289,28 @@ def test_dated_price_rules_share_a_complete_window_and_exclude_future_bars(monke
     options = dict(config=config, snapshot_df=snapshot, signal_date=day, daily_history_fetcher=history, batch_cache={})
     assert [p.code for p in screen("low_vol_relative_strength", **options).picks] == ["600001"]
     assert [p.code for p in screen("vcp_breakout", **options).picks] == ["600004"]
-    leaders = screen("sector_rotation", **options).picks
-    assert len(leaders) == 1 and leaders[0].code == "600004" and "测试" in leaders[0].reason
+    # The same VCP breakout closes at 13 versus MA20 of 11.55, too far above trend.
+    rejected = screen("sector_rotation", **options)
+    assert not rejected.picks and rejected.pause_reason
     assert sorted(calls) == ["000001", "000300", "399001", "399006", *codes]
+    def qualified(code, **kwargs):
+        bars = history(code, **kwargs)
+        if code == "600004":
+            bars = bars.astype({"open": float, "close": float})
+            bars.loc[60, ["open", "close", "high", "low"]] = [12.6, 12.6, 12.61, 12.59]
+        return bars
+
+    result = screen("sector_rotation", **{**options, "batch_cache": {}, "daily_history_fetcher": qualified})
+    assert result.strategy_version == "1.1"
+    assert [p.code for p in result.picks] == ["600004"] and "测试" in result.picks[0].reason
+
+    def fading(code, **kwargs):
+        bars = qualified(code, **kwargs)
+        if code != "600004":
+            bars.loc[55, ["open", "close", "high", "low"]] = [14, 14, 14.01, 13.99]
+        return bars
+
+    assert not screen("sector_rotation", **{**options, "batch_cache": {}, "daily_history_fetcher": fading}).picks
     options.update(batch_cache={}, daily_history_fetcher=lambda *a, **kw: history(*a, **kw).drop(index=3))
     with pytest.raises(RuntimeError, match="Insufficient daily coverage"):
         screen("vcp_breakout", **options)

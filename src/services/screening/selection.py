@@ -16,9 +16,22 @@ from src.services.screening.normalize import normalize_code, safe_text
 from src.services.screening.scorer import factor_score_columns
 
 LOW_VOL_RULE = "low_vol_relative_strength"
+SECTOR_RULE = "sector_rotation"
+SECTOR_VERSION = "1.1"
+
+
+def delayed_sector_entry(strategy, version):
+    return strategy == SECTOR_RULE and version == SECTOR_VERSION
+
+
+def sector_gap_blocked(opening, previous):
+    # Compare integer cents so a gap of exactly 3% is rejected.
+    return round(opening * 100) * 100 >= round(previous * 100) * 103
+
+
 RULE_REQUIREMENTS = {
     LOW_VOL_RULE: ("snapshot", "daily_k", "benchmark", "industry_context"),
-    "sector_rotation": ("snapshot", "daily_k", "benchmark", "industry_context"),
+    SECTOR_RULE: ("snapshot", "daily_k", "benchmark", "industry_context"),
     "vcp_breakout": ("snapshot", "daily_k"),
     "peg_growth": ("snapshot", "financial_report"),
     "earnings_surprise": ("snapshot", "financial_report", "earnings_forecast"),
@@ -112,8 +125,9 @@ def _relative_strength(frame, sessions, cache):
     if key not in cache:
         bars = _fetch_daily_sina("000300", lookback_days=120, is_index=True)
         index = aligned_history(bars, sessions)
-        cache[key] = (index.close.iloc[-1] / index.close.iloc[-21] - 1) * 100
-    frame["excess"] = frame.return_20d - cache[key]
+        cache[key] = {n: (index.close.iloc[-1] / index.close.iloc[-n - 1] - 1) * 100 for n in (5, 20)}
+    frame["excess"] = frame.return_20d - cache[key][20]
+    frame["excess_5d"] = frame.return_5d - cache[key][5]
 
 
 def low_vol_market_down(sessions: pd.DatetimeIndex) -> bool:
@@ -195,13 +209,18 @@ def _sector_leaders(frame: pd.DataFrame, session: date) -> pd.DataFrame:
     frame["industry"] = industry.replace("", pd.NA)
     grouped = frame.groupby("industry").excess
     frame["signal"] = grouped.transform("median")
+    frame["sector_5d"] = frame.groupby("industry").excess_5d.transform("median")
     if not grouped.transform("count").ge(3).any():
         raise RuntimeError("Insufficient sector membership data")
     strong = frame[grouped.transform("count").ge(3) & frame.signal.gt(0)
                    & frame.excess.gt(frame.signal) & frame.close_0.gt(frame.ma20)]
     leaders = strong.sort_values(["excess", "code"], ascending=[False, True]).drop_duplicates("industry").copy()
+    leaders["sector_eligible"] = (
+        leaders.sector_5d.gt(0) & leaders.close_0.gt(leaders.ma60) & leaders.close_0.le(leaders.ma20 * 1.10)
+    )
     leaders["reason"] = [
-        f"{r.industry} 20日超额中位数 {r.signal:+.2f} 个百分点，个股超额 {r.excess:+.2f} 个百分点"
+        f"{r.industry} 5日/20日超额中位数 {r.sector_5d:+.2f}/{r.signal:+.2f} 个百分点，"
+        f"个股20日超额 {r.excess:+.2f} 个百分点，站上MA60且高出MA20不超过10%"
         for r in leaders.itertuples()
     ]
     return leaders
@@ -220,7 +239,7 @@ def _technical_candidates(frame, session, rule, config, fetcher, cache):
         ]
         return chosen
     _relative_strength(data, sessions, cache)
-    if rule == "sector_rotation":
+    if rule == SECTOR_RULE:
         return _sector_leaders(data, session)
     quiet = data.volatility_20d_pct.rank(pct=True).le(0.30)
     chosen = data[quiet & data.excess.gt(0) & data.close_0.gt(data.ma20)].copy()

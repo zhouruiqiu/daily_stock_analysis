@@ -4,7 +4,7 @@ import { strategyEvaluationApi, type EvaluationCohort, type EvaluationStatus, ty
 
 const pct = (value?: number | null) => value == null ? '—' : `${value > 0 ? '+' : ''}${value.toFixed(2)}%`;
 const cohorts: Array<{ value: EvaluationCohort; label: string; description: string }> = [
-  { value: 'preopen_previous_close', label: '盘前策略榜', description: '使用上一交易日快照，个股和基准均从当日开盘价起算。' },
+  { value: 'preopen_previous_close', label: '盘前策略榜', description: '使用上一交易日快照。行业轮动 1.1 高开 ≥ 3% 跳过，09:35 后模拟入场，其他策略按开盘价。' },
   { value: 'opening_0945', label: '开盘策略榜', description: '09:45 记录个股和同期指数，缺少同期价格的批次不排名。' },
   { value: 'intraday_1000', label: '盘中策略榜', description: '10:00 记录个股和同期指数，缺少同期价格的批次不排名。' },
 ];
