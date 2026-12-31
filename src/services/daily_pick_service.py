@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import json
 import logging
 from statistics import mean
@@ -11,7 +12,9 @@ from sqlalchemy.exc import IntegrityError
 
 from src.core.trading_calendar import get_market_now, resolve_historical_daily_bar_date
 from src.services.daily_pick_market import DailyPickMarket
-from src.services.daily_pick_portfolio import INDEX, pct, replay, sessions_between
+from src.services.daily_pick_portfolio import (
+    HORIZON, INDEX, STOP, TARGET, exit_levels, exit_signal, pct, replay, sessions_between,
+)
 from src.services.daily_pick_selection import shortlist
 from src.services.strategy_evaluation_service import StrategyEvaluationService
 from src.services.strategy_outcome_service import StrategyOutcomeService
@@ -77,6 +80,12 @@ def morning(day, batch):
         if any(p.get("delayed_entry") for p in picks):
             note = "按标注时间模拟，未标注按开盘价，跟踪至 T+5"
         lines.extend(["", "────────────", note])
+        dates = StrategyOutcomeService._trade_days(day, HORIZON + 1)
+        if len(dates) > HORIZON and dates[0] == day:
+            lines.append(f"模拟退出　{dates[1]:%m-%d} 起监测 · {dates[HORIZON]:%m-%d} 收盘到期")
+        else:
+            lines.append("模拟退出　T+1 起监测 · T+5 收盘到期")
+        lines.append(f"止损 −{STOP:.0%} · 止盈 +{TARGET:.0%}（按模拟入场价）")
     else:
         lines.append("今日暂无入选股票")
     if batch["reason"]:
@@ -85,6 +94,12 @@ def morning(day, batch):
         lines.extend(["", "📌 数据说明"])
         lines.extend(f"• {warning}" for warning in batch["warnings"])
     return "\n".join(lines)
+
+
+def _trigger_price(level, reason):
+    """Show the first tradable cent at or beyond the mathematical threshold."""
+    rounding = ROUND_FLOOR if reason == "止损" else ROUND_CEILING
+    return Decimal(str(round(level, 8))).quantize(Decimal("0.01"), rounding=rounding)
 
 
 def evening(day, account):
@@ -106,6 +121,9 @@ def evening(day, account):
             pt = p["points"][-1]
             lines.append(f"{batch['day'][5:]} {p['name']} T+{pt['age']} · 持有 {pt['raw_pct']:+.2f}%"
                          f" · 风控 {pt['net_pct']:+.2f}% " + (p.get("exit") or {}).get("reason", ""))
+            if batch["day"] == str(day) and p.get("quantity") and not p.get("exit"):
+                stop, target = exit_levels(p["entry"])
+                lines.append(f"  模拟止损 ≤ {_trigger_price(stop, '止损')} · 止盈 ≥ {_trigger_price(target, '止盈')}")
     lines.extend(w for w in account["warnings"] if w.startswith(str(day)))
     if account["pause"]:
         lines.append(account["pause"])
@@ -282,6 +300,62 @@ class DailyPickService:
 
         return self._job(day, "sector_entry", collect)
 
+    def _exit_alerts(self, day, time, account, bars):
+        """Notify only live, sellable-age model positions. No changes to fills or NAV."""
+        positions = [p for b in account["batches"] for p in b["picks"]
+                     if p.get("quantity") and not p.get("exit") and p["age"] >= 1]
+        if not positions:
+            return set()
+
+        def actions():
+            values = self.market.actions(day, {p["code"] for p in positions})
+            if values is None:
+                raise ValueError("Corporate actions unavailable")
+            return values
+
+        adjustments = self._job(day, "exit_actions", actions)
+        signals = read_events(self.db, day, start=day, kinds=[
+            f"trigger_{p['code']}" for p in positions
+        ]).get(day, {})
+        triggered, due = set(), []
+        for p in positions:
+            code = p["code"]
+            bar = bars.get(code)
+            key = f"trigger_{code}"
+            signal = signals.get(key)
+            if not signal and bar and not bar.get("locked_down") and not bar.get("halted"):
+                action = (adjustments or {}).get(code, {})
+                # If ex-date data is unavailable, only use an unchanged previous close.
+                prior = (p["previous"] - p["dividends"]) / p["multiplier"]
+                if action or (bar.get("previous") and abs(prior - bar["previous"]) < 0.005):
+                    reason, _, shares, dividends, _, close = exit_signal(p, {**bar, **action}, p["age"])
+                    if reason:
+                        stop, target = exit_levels(p["entry"], shares, dividends)
+                        level = _trigger_price(stop if reason == "止损" else target, reason)
+                        content = (
+                            f"🔔 模拟退出提醒 · {reason} · {time}\n"
+                            f"{p['name']} {code} · {p['day'][5:]} 入选 · T+{p['age']}\n"
+                            f"盘中触及{reason}线 {level} · 检查价 {bar['close']:.2f}\n"
+                            f"当前模拟涨跌 {pct(close, p['entry']):+.2f}%\n"
+                            "仅提示触线，收盘复核，未实际下单。"
+                        )
+                        signal = self._job(day, key, lambda: {"content": content})
+            if signal:
+                triggered.add(code)
+                self._send(day, f"exit_{code}", signal["content"])
+            elif p["age"] >= HORIZON and time >= "14:30":
+                note = ""
+                if not bar or bar.get("halted"):
+                    note = " · 暂无有效行情"
+                elif bar.get("locked_down"):
+                    note = " · 一字跌停，可能顺延"
+                due.append(f"{p['name']} {code} · T+{p['age']}{note}")
+        if due:
+            content = "\n".join([f"⏰ 模拟持仓到期 · {day}", *due,
+                                 "计划今日收盘模拟退出，停牌或一字跌停顺延。未实际下单。"])
+            self._send(day, "expiry", content)
+        return triggered
+
     def _check(self, day, previous, time):
         codes, _, today = self._inputs(day, previous)
         bars = self.market.live(day, codes)
@@ -296,9 +370,12 @@ class DailyPickService:
                     for p in today.get("publish", {}).get("picks", []) if p["code"] in bars}}
             self._job(day, "opening_review", opening_review)
         account = replay(read_events(self.db, day), day, self.capital)
+        triggered = self._exit_alerts(day, time, account, bars)
         for batch in account["batches"][:6]:
             for p in batch["picks"]:
                 code = p["code"]
+                if code in triggered:
+                    continue
                 if p.get("delayed_entry") and not p.get("entry"):
                     continue
                 if code not in bars or p.get("exit") or p.get("skip"):

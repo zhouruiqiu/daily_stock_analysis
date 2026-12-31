@@ -16,12 +16,7 @@ from typing import Any, NamedTuple, Optional
 import pandas as pd
 import requests
 
-try:
-    import exchange_calendars as xcals
-except ImportError:  # pragma: no cover - dependency is present in supported installs
-    xcals = None
-
-from src.core.trading_calendar import get_market_now
+from src.core.trading_calendar import exchange_calendar, get_market_now
 from src.data.stock_index_loader import get_active_a_share_stock_codes
 
 from .base import BaseFetcher, DataFetchError, STANDARD_COLUMNS, normalize_stock_code, is_bse_code
@@ -396,13 +391,12 @@ def _is_capped_history_incomplete(
 
 
 def _first_trading_date_on_or_after(start_date: datetime) -> datetime:
-    if xcals is not None:
-        try:
-            cal = xcals.get_calendar("XSHG")
-            session = cal.date_to_session(start_date.date(), direction="next")
-            return datetime.combine(session.date(), datetime.min.time())
-        except Exception:
-            pass
+    try:
+        cal = exchange_calendar("XSHG")
+        session = cal.date_to_session(start_date.date(), direction="next")
+        return datetime.combine(session.date(), datetime.min.time())
+    except Exception:
+        pass
 
     current = start_date
     while current.weekday() >= 5:

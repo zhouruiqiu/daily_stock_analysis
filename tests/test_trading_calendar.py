@@ -996,3 +996,18 @@ class ComputeEffectiveRegionTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_shanghai_2027_sessions_match_published_closures_and_cross_year():
+    from src.services.strategy_outcome_service import StrategyOutcomeService
+
+    last = date(2026, 12, 31)
+    first = date(2027, 1, 4)
+    assert trading_calendar.get_next_trading_date("cn", last) == first
+    assert trading_calendar.resolve_historical_daily_bar_date("cn", first, "premarket") == last
+    assert trading_calendar.infer_market_phase("cn", datetime(2027, 1, 4, 10, 0)) == trading_calendar.MarketPhase.INTRADAY
+    assert not trading_calendar.is_market_open("cn", date(2027, 1, 1))
+    assert trading_calendar.get_next_trading_date("cn", date(2027, 2, 4)) == date(2027, 2, 15)
+    assert trading_calendar.get_next_trading_date("cn", date(2027, 9, 30)) == date(2027, 10, 8)
+    assert len(trading_calendar.get_trading_dates("cn", date(2027, 1, 1), date(2027, 12, 31))) == 243
+    assert StrategyOutcomeService._trade_days(last, 6) == [last, *[date(2027, 1, n) for n in range(4, 9)]]

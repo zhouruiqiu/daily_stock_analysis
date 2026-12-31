@@ -659,7 +659,7 @@ class TushareFetcher(BaseFetcher):
             ex = tc.MARKET_EXCHANGE.get("cn")
             if ex:
                 try:
-                    cal = tc.xcals.get_calendar(ex)
+                    cal = tc.exchange_calendar(ex)
                     first_session = cal.first_session.date()
                     last_session = cal.last_session.date()
                     if first_session <= china_now.date() <= last_session:

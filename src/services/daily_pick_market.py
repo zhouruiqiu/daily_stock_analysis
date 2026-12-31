@@ -160,6 +160,9 @@ class DailyPickMarket:
                 bars[code] = bar if code == INDEX else _limits(bar, number(f[47]), number(f[48]))
         return bars
 
+    def actions(self, day, codes):
+        return _action_map(day, codes)
+
     def sector_entry(self, day, pick, bar):
         """Price a single sector signal without changing the auction or the daily bar."""
         if bar.get("halted"):

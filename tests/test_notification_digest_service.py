@@ -371,7 +371,10 @@ class SchedulerDigestSlotTest(TestCase):
             "src.services.portfolio_trading_plan_service.PortfolioTradingPlanService.build_plan", return_value=plan,
         ) as build:
             coordinator.tick(datetime(2026, 8, 31, 15, 15))
+            config.notification_digest_times = ["10:05", "11:35"]
+            coordinator.tick(datetime(2026, 9, 1, 15, 15))
 
+        build.assert_called_once()
         self.assertEqual(build.call_args.kwargs["market_state"], "sustained_down")
         self.assertEqual([item[0] for item in operations], ["record", "flush"])
         self.assertIn("不构成收益保证或自动交易指令", operations[0][1])

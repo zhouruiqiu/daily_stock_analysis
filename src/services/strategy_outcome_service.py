@@ -175,9 +175,9 @@ class StrategyOutcomeService:
 
     @staticmethod
     def _trade_days(start: date, count: int) -> list[date]:
-        import exchange_calendars as xcals
+        from src.core.trading_calendar import exchange_calendar
 
-        cal = xcals.get_calendar("XSHG")
+        cal = exchange_calendar("XSHG")
         # Never substitute weekdays when an exchange holiday or calendar boundary intervenes.
         sessions = cal.sessions[cal.sessions.searchsorted(pd.Timestamp(start, tz=cal.sessions.tz)):]
         return [item.date() for item in sessions[:count]]

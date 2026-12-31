@@ -1558,6 +1558,8 @@ Optional daily paper picks use `DAILY_PICKS_ENABLED=true` (off by default). This
 
 Daily picks check Eastmoney disclosures in batches by issuer and use Sina for missing records. Empty, failed or day-old Eastmoney stock news queries also trigger a Sina lookup. Candidates without a verified announcement in the past 45 days are excluded.
 
+When the bundled XSHG calendar ends in 2026, the application uses the [SSE 2027 holiday schedule](https://www.sse.com.cn/disclosure/announcement/general/c/c_20261223_10841920.shtml) to extend it through 2027. See [exit alerts](notifications_EN.md#daily-paper-picks) for the T+1 and T+5 reminder schedule.
+
 The 5-session model follows each batch from T+0 through T+5. It compares holding returns with simulated exits from T+1 at −5% or +10%, allowing for fees, opening gaps, suspensions and verified distributions. Unverified corporate actions are flagged. Initial capital defaults to CNY 100,000. New exposure is limited to one sixth per day, 10% per stock, 30% per industry and a 20% cash reserve. A 1.5% daily loss pauses the next entry session, a 4% weekly drawdown limits new exposure to a 40% portfolio cap and an 8% drawdown locks new entries. Read-only data is available at `GET /api/v1/screening/evaluation/daily-picks`. See the [model rules](screening-engine.md#每日模拟推荐).
 
 Enable `STRATEGY_EVALUATION_ENABLED=true` and run the scheduler. The Web leaderboard at `/strategy-leaderboard` separates pre-open, opening and intraday picks. In Shanghai time, the scheduler can recover a missed 09:25 run before 09:30. Pre-open rules completed at or after 09:30 are excluded from opening-price returns. Missed 09:45 and 10:00 live signals are never reconstructed. The 15:10 review can run until 18:00, exclusive, on the same day.

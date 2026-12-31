@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date
+from math import isclose
 from statistics import mean
 
 from src.core.trading_calendar import get_trading_dates
@@ -80,30 +81,45 @@ def _allocate(batch, quotes, active, cash, limit, entries):
     return cash
 
 
+def exit_levels(entry, shares=1, dividends=0):
+    """Translate total-return thresholds back to quoted prices after corporate actions."""
+    return ((entry * (1 - STOP) - dividends) / shares, (entry * (1 + TARGET) - dividends) / shares)
+
+
+def exit_signal(p, bar, age, *, at_close=False):
+    """Use the same total-return thresholds for alerts and the closing simulation."""
+    shares, dividends = p["multiplier"], p["dividends"]
+    if age:
+        dividends += shares * bar.get("dividend", 0)
+        shares *= 1 + bar.get("split", 0)
+    high, close = bar["high"] * shares + dividends, bar["close"] * shares + dividends
+    reason, value = "", 0
+    if age and not p["exit"] and not bar.get("halted") and not bar.get("locked_down"):
+        stop, target = exit_levels(p["entry"], shares, dividends)
+        opening = bar["open"]
+        if opening >= target or isclose(opening, target):
+            reason, value = "止盈", opening
+        elif bar["low"] <= stop or isclose(bar["low"], stop):
+            reason, value = "止损", min(opening, stop)
+        elif bar["high"] >= target or isclose(bar["high"], target):
+            reason, value = "止盈", target
+        elif at_close and age >= HORIZON:
+            reason, value = "到期", bar["close"]
+        if reason:
+            value = value * shares + dividends
+    return reason, value, shares, dividends, high, close
+
+
 def _mark(p, bar, index, day, age):
     """Corporate actions apply only to existing positions, never to ex-day purchases."""
-    if age:
-        p["dividends"] += p["multiplier"] * bar.get("dividend", 0)
-        p["multiplier"] *= 1 + bar.get("split", 0)
-    shares, dividends, entry = p["multiplier"], p["dividends"], p["entry"]
-    opening, high, low, close = [bar[key] * shares + dividends for key in ("open", "high", "low", "close")]
+    reason, value, shares, dividends, high, close = exit_signal(p, bar, age, at_close=True)
+    p.update(multiplier=shares, dividends=dividends)
+    entry = p["entry"]
     proceeds = 0
-    if age and not p["exit"] and not bar.get("halted") and not bar.get("locked_down"):
-        stop, target = entry * (1 - STOP), entry * (1 + TARGET)
-        if opening >= target:
-            reason, value = "止盈", opening
-        elif low <= stop:
-            reason, value = "止损", min(opening, stop)
-        elif high >= target:
-            reason, value = "止盈", target
-        elif age >= HORIZON:
-            reason, value = "到期", close
-        else:
-            reason, value = "", 0
-        if reason:
-            p["exit"] = {"day": day.isoformat(), "reason": reason, "price": round((value - dividends) / shares, 4)}
-            p["received"] = dividends + (value - dividends) * (1 - p["fee"])
-            proceeds = p["received"] * p["quantity"]
+    if reason:
+        p["exit"] = {"day": day.isoformat(), "reason": reason, "price": round((value - dividends) / shares, 4)}
+        p["received"] = dividends + (value - dividends) * (1 - p["fee"])
+        proceeds = p["received"] * p["quantity"]
     if age <= HORIZON:
         raw = pct(close, entry)
         benchmark = pct(index["close"], p["index_entry"])

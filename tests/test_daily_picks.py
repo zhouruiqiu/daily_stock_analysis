@@ -90,6 +90,9 @@ def test_limits_gaps_and_deduplication():
 
 
 class Quotes:
+    def actions(self, day, codes):
+        return {}
+
     def prepare(self, day, previous):
         return dict(news=["银行板块"], flows={"600036": 123}, down=False, suspended=[])
 
@@ -158,6 +161,7 @@ def test_scheduler_and_durable_publication_across_restart(db, monkeypatch):
     messages = sent[NotificationChannel.WECHAT]
     assert sent[NotificationChannel.WECHAT_WORK_APP] == messages
     assert len(messages) == 13 and "招商银行" in messages[0] and "T+5" in messages[-1]
+    assert "模拟止损 ≤ 19.00 · 止盈 ≥ 22.00" in messages[1]
     assert not any("100000" in text or "股数" in text or "成本" in text for text in messages)
     assert not data["pending"] and json.dumps(data, allow_nan=False)
 
@@ -172,6 +176,9 @@ def test_morning_separates_quotes_and_keeps_each_risk_when_they_differ():
     signal = dict(picks=[first, second], reason="", warnings=["部分策略缺失"])
     text = morning(DAY, signal)
     assert text.count("风险偏高") == 1
+    year_end = morning(date(2026, 12, 31), signal)
+    assert "01-04 起监测 · 01-08 收盘到期" in year_end
+    assert "止损 −5%" in year_end and "止盈 +10%" in year_end
     assert "8.87\n\n02  安井食品 603345" in text
     assert "90.87 – 94.57\n突破参考　95.50" in text
     assert text.endswith("• 部分策略缺失")
@@ -496,3 +503,72 @@ def test_combined_signal_marks_only_new_rotation_picks_for_delayed_entry():
     old = shortlist(run, prior, {"items": []}, {"pause": "", "reservations": {}, "capital": 100000},
                     Quotes(), DAY)
     assert not any(p["delayed_entry"] for p in old["picks"])
+
+
+def test_intraday_exit_signals_survive_restart_allow_expiry_and_ignore_same_day(db):
+    cfg = Config(daily_picks_enabled=True)
+    sent = []
+    notifier = SimpleNamespace(get_channels_for_route=lambda _: [NotificationChannel.WECHAT],
+                               send_with_results=lambda text, **kw: sent.append(text) or True)
+
+    class Live(Quotes):
+        def live(self, day, codes):
+            prices = super().live(day, codes)
+            prices['600036'] = bar(20, low=18, high=21)
+            prices['000066'] = bar(20, high=23)
+            prices['002384'] = bar(20, high=24, low=18)
+            return prices
+
+    def worker():
+        return DailyPickService(cfg, market=Live(), notifier=notifier)
+
+    def tick(d, h, m):
+        worker().run(datetime(d.year, d.month, d.day, h, m, tzinfo=ZoneInfo("Asia/Shanghai")))
+
+    positions = batch("600036", "000066", "600001")
+    svc = worker()
+    svc._job(DAY, "publish", lambda: positions)
+    for d in DAYS[:5]:
+        svc._job(d, "verify", lambda: {"bars": Quotes().live(d, {INDEX, '600036', '000066', '600001'})})
+    svc._job(DAYS[5], "publish", lambda: batch("002384"))
+    tick(DAYS[5], 9, 30)
+    tick(DAYS[5], 14, 29)
+    assert len(sent) == 2
+    assert "止损" in sent[0] and "19.00" in sent[0]
+    assert "止盈" in sent[1] and "22.00" in sent[1]
+    tick(DAYS[5], 14, 30)
+    tick(DAYS[5], 14, 31)
+    assert len(sent) == 3 and "到期" in sent[2] and "600001" in sent[2]
+    assert not any("002384" in text or "股数" in text or "本金" in text for text in sent)
+    assert not any(p.get("exit") for b in report(db, DAYS[5], 100000)["batches"] for p in b["picks"])
+
+
+def test_intraday_exit_adjusts_for_dividends_and_does_not_claim_locked_fills(db):
+    cfg = Config(daily_picks_enabled=True)
+    sent = []
+    notifier = SimpleNamespace(get_channels_for_route=lambda _: [NotificationChannel.WECHAT],
+                               send_with_results=lambda text, **kw: sent.append(text) or True)
+    market = Quotes()
+    market.actions = lambda *_: {"600036": {"split": 1, "dividend": 1}}
+    svc = DailyPickService(cfg, market=market, notifier=notifier)
+    a = replay(tape(), DAYS[1], 100000)
+    svc._exit_alerts(DAYS[2], "10:00", a, {"600036": bar(9.5)})
+    svc._exit_alerts(DAYS[2], "10:01", a, {"600036": bar(8, locked_down=True)})
+    assert not sent
+    svc._exit_alerts(DAYS[2], "10:02", a, {"600036": bar(9.5, high=10.6)})
+    assert len(sent) == 1 and "止盈" in sent[0] and "10.50" in sent[0]
+
+
+def test_exit_lines_use_tradable_cents_and_maturity_is_not_a_sale():
+    from src.services.daily_pick_service import evening
+    from src.services.daily_pick_portfolio import exit_signal
+
+    events = tape()
+    events[DAY]["close"]["bars"]["600036"] = bar(12.03)
+    account = replay(events, DAY, 100000)
+    text = evening(DAY, account)
+    assert "止损 ≤ 11.42" in text and "止盈 ≥ 13.24" in text
+    p = account["batches"][0]["picks"][0]
+    assert not exit_signal(p, bar(12, low=11.43, high=13.23), 5)[0]
+    assert exit_signal(p, bar(12, low=11.42), 1)[0] == "止损"
+    assert exit_signal(p, bar(12, high=13.24), 1)[0] == "止盈"
